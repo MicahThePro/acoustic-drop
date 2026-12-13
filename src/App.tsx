@@ -11,20 +11,22 @@ export default function App() {
 
       <header className="hero">
         <p className="brand">Acoustic Drop</p>
-        <h1>Send text through the air as sound.</h1>
+        <h1>Hide any file inside machine tones.</h1>
         <p className="tagline">
-          Offline-first tones — encode locally, decode exactly, no internet required.
+          Import a file, download an obfuscated multi-carrier MP3. Import that MP3 to recover the
+          exact file — offline, no speakers, no microphone.
         </p>
         <div className="hero-cta">
           <a className="btn btn-primary" href="#encode">
-            Encode text
+            Encode file
           </a>
           <a className="btn btn-secondary" href="#decode">
-            Decode audio
+            Decode MP3
           </a>
         </div>
         <p className="privacy-note">
-          Everything runs on this device. Encode and decode never leave your browser.
+          Everything runs locally in your browser. Encoded tones are never played back — download
+          and import only. Max file size 1 GB (memory permitting).
         </p>
       </header>
 
@@ -35,8 +37,9 @@ export default function App() {
 
       <footer className="footer">
         <p>
-          Acoustic Drop defaults to Robust mode for real rooms (TV/talk/fan): slower
-          mid-band 4-FSK with heavy repetition. Machine audio, not speech — fully local.
+          Protocol v6 packs scrambled file bytes into interleaved 8-carrier 4-FSK tones, then MP3.
+          Designed so casual inspection cannot recover the payload; our decoder round-trips exact
+          bytes.
         </p>
       </footer>
     </div>

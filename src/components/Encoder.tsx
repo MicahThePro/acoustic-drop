@@ -1,70 +1,52 @@
 import { useRef, useState } from 'react'
-import { encodeTextToSamples } from '../audio/encode'
-import { downloadBlob, samplesToMp3Blob } from '../audio/mp3'
-import { playSamples } from '../audio/playback'
-import {
-  DEFAULT_MODE,
-  MODES,
-  type TransferMode,
-  estimateDurationSeconds,
-} from '../audio/protocol'
+import { encodeFileToMp3 } from '../audio/encode'
+import { downloadBlob } from '../audio/mp3'
+import { MAX_FILE_BYTES, estimateDurationSeconds, payloadBitrate } from '../audio/protocol'
 
-type Busy = 'idle' | 'playing' | 'encoding'
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
 
 export function Encoder() {
-  const [text, setText] = useState('Hello from Acoustic Drop — text as sound.')
-  const [mode, setMode] = useState<TransferMode>(DEFAULT_MODE)
-  const [busy, setBusy] = useState<Busy>('idle')
-  const [status, setStatus] = useState('Type or paste text, then play or download.')
-  const stopRef = useRef<(() => void) | null>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [status, setStatus] = useState(
+    'Import any file (max 1 GB). Export is an MP3 of obfuscated tones — never played in the browser.',
+  )
+  const [dragOver, setDragOver] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
 
-  const eta = text ? estimateDurationSeconds(text, mode) : 0
+  const eta = file ? estimateDurationSeconds(file.size, file.name) : 0
 
-  async function handlePlay() {
-    if (!text.trim()) {
-      setStatus('Enter some text to encode.')
+  async function runEncode(f: File) {
+    if (f.size > MAX_FILE_BYTES) {
+      setStatus('File exceeds the 1 GB limit.')
       return
     }
-    stopRef.current?.()
-    setBusy('playing')
-    setStatus(`Playing ${MODES[mode].label} tones (~${eta.toFixed(1)}s)…`)
+    setFile(f)
+    setBusy(true)
+    setProgress(0)
+    setStatus(`Encoding ${f.name}…`)
     try {
-      const samples = encodeTextToSamples(text, mode)
-      const handle = await playSamples(samples, () => {
-        setBusy('idle')
-        setStatus('Playback finished. Another device can listen and decode.')
+      const { blob } = await encodeFileToMp3(f, (p) => {
+        setProgress(p.ratio)
+        setStatus(p.message)
       })
-      stopRef.current = handle.stop
+      const outName = `${f.name.replace(/\.[^.]+$/, '') || 'file'}.acoustic-drop.mp3`
+      downloadBlob(blob, outName)
+      setStatus(
+        `Downloaded ${outName} (${formatBytes(blob.size)}). Import this MP3 on the decode side to recover the exact file.`,
+      )
+      setProgress(1)
     } catch (e) {
-      setBusy('idle')
-      setStatus(e instanceof Error ? e.message : 'Playback failed')
-    }
-  }
-
-  function handleStop() {
-    stopRef.current?.()
-    stopRef.current = null
-    setBusy('idle')
-    setStatus('Playback stopped.')
-  }
-
-  async function handleDownload() {
-    if (!text.trim()) {
-      setStatus('Enter some text to encode.')
-      return
-    }
-    setBusy('encoding')
-    setStatus('Encoding MP3…')
-    try {
-      const samples = encodeTextToSamples(text, mode)
-      const blob = await samplesToMp3Blob(samples)
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      downloadBlob(blob, `acoustic-drop-${mode}-${stamp}.mp3`)
-      setStatus(`Downloaded MP3 (${blob.size.toLocaleString()} bytes). Fully offline.`)
-    } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'MP3 export failed')
+      setStatus(e instanceof Error ? e.message : 'Encode failed')
+      setProgress(0)
     } finally {
-      setBusy('idle')
+      setBusy(false)
     }
   }
 
@@ -72,76 +54,62 @@ export function Encoder() {
     <section className="panel encode-panel" id="encode">
       <div className="panel-head">
         <p className="panel-kicker">Encode</p>
-        <h2>Turn text into tones</h2>
+        <h2>File → MP3 tones</h2>
         <p className="panel-lead">
-          Noise-hardened mid-band 4-FSK with framing, CRC, and heavy repetition — not speech.
+          Any file type becomes a downloadable MP3 of multi-carrier obfuscated tones. Nothing is
+          played through speakers.
         </p>
       </div>
 
-      <label className="field-label" htmlFor="encode-text">
-        Message
-      </label>
-      <textarea
-        id="encode-text"
-        className="text-input"
-        rows={6}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder="Paste or type the text to transfer…"
-        spellCheck={false}
-      />
-
-      <fieldset className="mode-fieldset">
-        <legend className="field-label">Transfer mode</legend>
-        <label className="mode-option">
-          <input
-            type="radio"
-            name="encode-mode"
-            checked={mode === 'robust'}
-            onChange={() => setMode('robust')}
-          />
-          <span>
-            <strong>Robust</strong> — best for TV, talk, or fan noise (slower)
-          </span>
-        </label>
-        <label className="mode-option">
-          <input
-            type="radio"
-            name="encode-mode"
-            checked={mode === 'standard'}
-            onChange={() => setMode('standard')}
-          />
-          <span>
-            <strong>Standard</strong> — still noise-tolerant, a bit faster
-          </span>
-        </label>
-        <p className="mode-eta">Estimated audio ~{eta.toFixed(1)}s</p>
-      </fieldset>
-
-      <div className="action-row">
-        {busy === 'playing' ? (
-          <button type="button" className="btn btn-ghost" onClick={handleStop}>
-            Stop
-          </button>
-        ) : (
+      <div
+        className={`dropzone ${dragOver ? 'is-active' : ''}`}
+        onDragEnter={(e) => {
+          e.preventDefault()
+          setDragOver(true)
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragOver(false)
+          const f = e.dataTransfer.files?.[0]
+          if (f && !busy) void runEncode(f)
+        }}
+      >
+        <p>{file ? file.name : 'Drop a file here (max 1 GB)'}</p>
+        {file ? (
+          <p className="mode-eta">
+            {formatBytes(file.size)} · ~{eta.toFixed(1)}s of tone audio · ~{payloadBitrate()} bps
+            payload
+          </p>
+        ) : null}
+        <div className="action-row">
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void handlePlay()}
-            disabled={busy !== 'idle'}
+            disabled={busy}
+            onClick={() => inputRef.current?.click()}
           >
-            Play tones
+            {busy ? 'Encoding…' : 'Import file'}
           </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => void handleDownload()}
-          disabled={busy !== 'idle'}
-        >
-          {busy === 'encoding' ? 'Encoding…' : 'Download MP3'}
-        </button>
+        </div>
+        <input
+          ref={inputRef}
+          type="file"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0]
+            if (f) void runEncode(f)
+            e.target.value = ''
+          }}
+        />
       </div>
+
+      {busy || progress > 0 ? (
+        <div className="progress-track" aria-hidden="true">
+          <div className="progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
+        </div>
+      ) : null}
 
       <p className="status-line" role="status">
         {status}

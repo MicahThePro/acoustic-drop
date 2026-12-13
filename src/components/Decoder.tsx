@@ -1,132 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { decodeArrayBuffer, decodeSamples } from '../audio/decode'
-import { startMicCapture, type MicSession } from '../audio/mic'
-import { DEFAULT_MODE, type TransferMode } from '../audio/protocol'
-
-type Phase = 'idle' | 'syncing' | 'decoding' | 'success' | 'failure'
+import { useRef, useState } from 'react'
+import { decodeMp3ToFile } from '../audio/decode'
+import { downloadBlob } from '../audio/mp3'
 
 export function Decoder() {
-  const [phase, setPhase] = useState<Phase>('idle')
+  const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState(
-    'Upload audio, drop a file, or listen with the mic. Prefer Robust encoding in noisy rooms.',
+    'Import an Acoustic Drop MP3 to recover the exact original file. No microphone — download only.',
   )
-  const [result, setResult] = useState('')
-  const [preferred, setPreferred] = useState<TransferMode>(DEFAULT_MODE)
-  const [listening, setListening] = useState(false)
   const [dragOver, setDragOver] = useState(false)
-  const micRef = useRef<MicSession | null>(null)
-  const timerRef = useRef<number | null>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const preferredRef = useRef(preferred)
-  preferredRef.current = preferred
+  const inputRef = useRef<HTMLInputElement>(null)
 
-  const stopListen = useCallback(() => {
-    if (timerRef.current != null) {
-      window.clearInterval(timerRef.current)
-      timerRef.current = null
-    }
-    micRef.current?.stop()
-    micRef.current = null
-    setListening(false)
-  }, [])
-
-  useEffect(() => () => stopListen(), [stopListen])
-
-  async function decodeFile(file: File) {
-    stopListen()
-    setPhase('decoding')
-    setStatus(`Decoding ${file.name}…`)
-    setResult('')
+  async function runDecode(f: File) {
+    setBusy(true)
+    setProgress(0)
+    setStatus(`Decoding ${f.name}…`)
     try {
-      const buf = await file.arrayBuffer()
-      const decoded = await decodeArrayBuffer(buf, undefined, preferred)
-      if (decoded.ok) {
-        setPhase('success')
-        setResult(decoded.text)
-        setStatus(`Decoded successfully (${decoded.mode} mode) — exact text recovered locally.`)
-      } else {
-        setPhase('failure')
-        setStatus(decoded.message)
-      }
-    } catch (e) {
-      setPhase('failure')
-      setStatus(e instanceof Error ? e.message : 'Could not read audio file')
-    }
-  }
-
-  async function handleListen() {
-    if (listening) {
-      stopListen()
-      setPhase('idle')
-      setStatus('Microphone stopped.')
-      return
-    }
-
-    setResult('')
-    setPhase('syncing')
-    setStatus('Listening for Acoustic Drop tones…')
-    try {
-      const session = await startMicCapture()
-      micRef.current = session
-      setListening(true)
-
-      timerRef.current = window.setInterval(() => {
-        const samples = session.getSamples()
-        // Need a longer buffer for robust-mode frames.
-        if (samples.length < session.sampleRate * 1.5) {
-          setPhase('syncing')
-          setStatus('Syncing — waiting for a strong preamble…')
-          return
-        }
-        setPhase('decoding')
-        setStatus('Decoding captured audio…')
-        const decoded = decodeSamples(samples, session.sampleRate, preferredRef.current)
-        if (decoded.ok) {
-          setPhase('success')
-          setResult(decoded.text)
-          setStatus(`Live decode succeeded (${decoded.mode}) — exact text recovered locally.`)
-          stopListen()
-        } else {
-          setPhase('syncing')
-          setStatus(`Listening… ${decoded.message}`)
-        }
-      }, 900)
-    } catch (e) {
-      setPhase('failure')
+      const recovered = await decodeMp3ToFile(f, (p) => {
+        setProgress(p.ratio)
+        setStatus(p.message)
+      })
+      const blob = new Blob([new Uint8Array(recovered.data)], {
+        type: recovered.mime || 'application/octet-stream',
+      })
+      downloadBlob(blob, recovered.name || 'recovered.bin')
       setStatus(
-        e instanceof Error
-          ? e.message
-          : 'Microphone permission denied or unavailable',
+        `Recovered ${recovered.name} (${recovered.data.length.toLocaleString()} bytes) and started download.`,
       )
-      stopListen()
+      setProgress(1)
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : 'Decode failed')
+      setProgress(0)
+    } finally {
+      setBusy(false)
     }
-  }
-
-  function onDrop(e: React.DragEvent) {
-    e.preventDefault()
-    setDragOver(false)
-    const file = e.dataTransfer.files?.[0]
-    if (file) void decodeFile(file)
   }
 
   return (
     <section className="panel decode-panel" id="decode">
       <div className="panel-head">
         <p className="panel-kicker">Decode</p>
-        <h2>Recover exact text</h2>
+        <h2>MP3 tones → file</h2>
         <p className="panel-lead">
-          From an MP3/WAV upload, drag-and-drop, or live microphone capture.
+          Import the encoded MP3 to download the exact original bytes. All processing stays on this
+          device.
         </p>
       </div>
-
-      <label className="mode-option compact">
-        <input
-          type="checkbox"
-          checked={preferred === 'robust'}
-          onChange={(e) => setPreferred(e.target.checked ? 'robust' : 'standard')}
-        />
-        <span>Prefer Robust mode when listening (tries both automatically)</span>
-      </label>
 
       <div
         className={`dropzone ${dragOver ? 'is-active' : ''}`}
@@ -136,64 +55,46 @@ export function Decoder() {
         }}
         onDragOver={(e) => e.preventDefault()}
         onDragLeave={() => setDragOver(false)}
-        onDrop={onDrop}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragOver(false)
+          const f = e.dataTransfer.files?.[0]
+          if (f && !busy) void runDecode(f)
+        }}
       >
-        <p>Drop an encoded audio file here</p>
+        <p>Drop an Acoustic Drop MP3 here</p>
         <div className="action-row">
           <button
             type="button"
-            className="btn btn-secondary"
-            onClick={() => fileRef.current?.click()}
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => inputRef.current?.click()}
           >
-            Upload audio
-          </button>
-          <button
-            type="button"
-            className={`btn ${listening ? 'btn-ghost' : 'btn-primary'}`}
-            onClick={() => void handleListen()}
-          >
-            {listening ? 'Stop mic' : 'Listen with mic'}
+            {busy ? 'Decoding…' : 'Import MP3'}
           </button>
         </div>
         <input
-          ref={fileRef}
+          ref={inputRef}
           type="file"
-          accept="audio/*,.mp3,.wav,.ogg,.webm,.m4a"
+          accept="audio/mpeg,audio/mp3,.mp3"
           hidden
           onChange={(e) => {
-            const file = e.target.files?.[0]
-            if (file) void decodeFile(file)
+            const f = e.target.files?.[0]
+            if (f) void runDecode(f)
             e.target.value = ''
           }}
         />
       </div>
 
-      <p className={`status-line phase-${phase}`} role="status">
-        <span className="phase-dot" aria-hidden="true" />
-        {status}
-      </p>
-
-      {result ? (
-        <div className="result-block">
-          <label className="field-label" htmlFor="decode-result">
-            Recovered text
-          </label>
-          <textarea
-            id="decode-result"
-            className="text-input result"
-            rows={6}
-            readOnly
-            value={result}
-          />
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => void navigator.clipboard.writeText(result)}
-          >
-            Copy text
-          </button>
+      {busy || progress > 0 ? (
+        <div className="progress-track" aria-hidden="true">
+          <div className="progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
         </div>
       ) : null}
+
+      <p className="status-line" role="status">
+        {status}
+      </p>
     </section>
   )
 }

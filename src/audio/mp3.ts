@@ -10,22 +10,58 @@ function floatTo16BitPCM(samples: Float32Array): Int16Array {
   return out
 }
 
-/** Encode mono float PCM to an MP3 Blob (128 kbps). */
-export async function samplesToMp3Blob(samples: Float32Array): Promise<Blob> {
-  const encoder = new Mp3Encoder(1, SAMPLE_RATE, 128)
-  const pcm = floatTo16BitPCM(samples)
-  const block = 1152
+export type Mp3StreamEncoder = {
+  push: (samples: Float32Array) => void
+  finish: () => Blob
+}
+
+/** Incremental MP3 encoder for chunked PCM → Blob. */
+export function createMp3Encoder(kbps = 128): Mp3StreamEncoder {
+  const encoder = new Mp3Encoder(1, SAMPLE_RATE, kbps)
   const parts: BlobPart[] = []
+  const block = 1152
+  let pending = new Int16Array(0)
 
-  for (let i = 0; i < pcm.length; i += block) {
-    const slice = pcm.subarray(i, Math.min(i + block, pcm.length))
-    const buf = encoder.encodeBuffer(slice)
-    if (buf.length > 0) parts.push(Uint8Array.from(buf))
+  const flushPcm = (pcm: Int16Array, final = false) => {
+    let offset = 0
+    const merged = new Int16Array(pending.length + pcm.length)
+    merged.set(pending, 0)
+    merged.set(pcm, pending.length)
+    pending = new Int16Array(0)
+    while (offset + block <= merged.length) {
+      const slice = merged.subarray(offset, offset + block)
+      const buf = encoder.encodeBuffer(slice)
+      if (buf.length) parts.push(Uint8Array.from(buf))
+      offset += block
+    }
+    if (final) {
+      if (offset < merged.length) {
+        const tail = merged.subarray(offset)
+        const padded = new Int16Array(block)
+        padded.set(tail)
+        const buf = encoder.encodeBuffer(padded)
+        if (buf.length) parts.push(Uint8Array.from(buf))
+      }
+      const end = encoder.flush()
+      if (end.length) parts.push(Uint8Array.from(end))
+    } else {
+      pending = merged.subarray(offset)
+    }
   }
-  const end = encoder.flush()
-  if (end.length > 0) parts.push(Uint8Array.from(end))
 
-  return new Blob(parts, { type: 'audio/mpeg' })
+  return {
+    push: (samples) => flushPcm(floatTo16BitPCM(samples), false),
+    finish: () => {
+      flushPcm(new Int16Array(0), true)
+      return new Blob(parts, { type: 'audio/mpeg' })
+    },
+  }
+}
+
+export async function samplesToMp3Blob(samples: Float32Array): Promise<Blob> {
+  const enc = createMp3Encoder()
+  enc.push(samples)
+  return enc.finish()
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
