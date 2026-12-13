@@ -10,11 +10,7 @@ import {
   bytesToSlots,
   slotsToBytes,
 } from './protocol'
-import {
-  carrierAlphabets,
-  deinterleaveSlots,
-  interleaveSlots,
-} from './scramble'
+import { carrierAlphabets } from './scramble'
 
 /** Lead-in samples written by the modulator — sync should live near here. */
 const LEAD_SAMPLES = Math.floor(SAMPLE_RATE * 0.04)
@@ -259,7 +255,37 @@ function findSyncOffset(
   }
 
   if (!Number.isFinite(bestScore) || bestScore <= 0) {
-    throw new Error('Could not sync to Acoustic Drop signal in this MP3')
+    throw new Error('Could not sync to Acoustic Drop signal in this WAV')
+  }
+  // Prefer locks near the known lead-in when scores are close (avoids false early locks).
+  const nearLead = LEAD_SAMPLES
+  if (Math.abs(bestOffset - nearLead) > SAMPLES_PER_SYMBOL) {
+    let leadBest = nearLead
+    let leadBestScore = -Infinity
+    for (
+      let offset = Math.max(0, nearLead - medStep * 2);
+      offset <= Math.min(searchEnd, nearLead + medStep * 2);
+      offset++
+    ) {
+      const score = preambleScoreAt(
+        samples,
+        offset,
+        bank,
+        maps,
+        powers,
+        s1,
+        s2,
+        PREAMBLE.length,
+      )
+      if (score > leadBestScore) {
+        leadBestScore = score
+        leadBest = offset
+      }
+    }
+    if (leadBestScore > 0 && leadBestScore >= bestScore * 0.85) {
+      bestOffset = leadBest
+      bestScore = leadBestScore
+    }
   }
   onProgress?.({ phase: 'sync', ratio: 0.22, message: 'Preamble locked' })
   return bestOffset
@@ -303,12 +329,14 @@ function findSof(stream: number[][]): number {
     for (let j = 0; j < SOF.length; j++) {
       const got = stream[i + j]!
       const expected = SOF[j]!
-      let hits = 0
-      for (const g of got) if (g === expected) hits++
-      if (hits < CARRIER_COUNT - 1) {
-        ok = false
-        break
+      // Require unanimous carrier agreement — SOF is short and must not false-trigger in data.
+      for (const g of got) {
+        if (g !== expected) {
+          ok = false
+          break
+        }
       }
+      if (!ok) break
     }
     if (ok) return i
   }
@@ -322,8 +350,9 @@ export function modulateWireBytes(
   onProgress?: (ratio: number, message: string) => void,
 ): Float32Array {
   const alphabets = carrierAlphabets(nonce)
-  let dataSlots = bytesToSlots(wire)
-  dataSlots = interleaveSlots(dataSlots, nonce)
+  // v7: no slot interleave — header stays at the start of the data stream so
+  // decode can read length progressively (critical for multi-minute WAVs).
+  const dataSlots = bytesToSlots(wire)
   const control: number[][] = [
     ...PREAMBLE.map((s) => Array.from({ length: CARRIER_COUNT }, () => s)),
     ...SOF.map((s) => Array.from({ length: CARRIER_COUNT }, () => s)),
@@ -406,16 +435,15 @@ export function demodulateToWireBytes(
   const sofAt = findSof(stream)
   if (sofAt < 0) throw new Error('Missing start-of-frame marker')
 
-  let dataSlots = stream.slice(sofAt + SOF.length, sofAt + SOF.length + needDataSlots)
+  const dataSlots = stream.slice(sofAt + SOF.length, sofAt + SOF.length + needDataSlots)
   if (dataSlots.length < needDataSlots) throw new Error('Incomplete data after sync')
-  dataSlots = deinterleaveSlots(dataSlots, nonce)
   onProgress?.({ phase: 'done', ratio: 1, message: 'Demodulation complete' })
   return slotsToBytes(dataSlots, wireByteLength)
 }
 
 /**
- * Sync once, demodulate all data slots suggested by audio length, then recover
- * the wire by trying nearby slot counts (interleave requires the exact encode length).
+ * Sync once, read the header from the start of the (non-interleaved) data stream,
+ * then demodulate exactly the declared wire length — no slot-count guessing.
  */
 export function demodulateAcousticFile(
   samples: Float32Array,
@@ -429,37 +457,68 @@ export function demodulateAcousticFile(
 
   const refined = findSyncOffset(samples, bank, maps, PREAMBLE.length + SOF.length + 8, onProgress)
 
-  // Demod control + as many data slots as the PCM can hold (minus soft tail).
-  const tailGuard = Math.floor(SAMPLE_RATE * 0.03)
-  const maxSlots = Math.max(
-    PREAMBLE.length + SOF.length + 1,
-    Math.floor((samples.length - refined - tailGuard) / SAMPLES_PER_SYMBOL),
+  let stream = detectSlots(
+    samples,
+    refined,
+    PREAMBLE.length + SOF.length + 8,
+    bank,
+    maps,
+    onProgress,
+    0.24,
+    0.3,
   )
-  const stream = detectSlots(samples, refined, maxSlots, bank, maps, onProgress, 0.24, 0.9)
   const sofAt = findSof(stream)
-  if (sofAt < 0) throw new Error('Missing start-of-frame marker')
+  if (sofAt < 0) throw new Error('Missing start-of-frame marker in WAV')
+  const dataStart = sofAt + SOF.length
 
-  const dataAll = stream.slice(sofAt + SOF.length)
-  if (dataAll.length < 1) throw new Error('No data symbols after sync')
+  /** Grow the symbol stream up to `count` data slots (or until PCM ends). */
+  const growDataSlots = (count: number): number => {
+    const needTotal = dataStart + count
+    if (stream.length >= needTotal) return count
+    const missing = needTotal - stream.length
+    const more = detectSlots(
+      samples,
+      refined + stream.length * SAMPLES_PER_SYMBOL,
+      missing,
+      bank,
+      maps,
+      onProgress,
+      0.3,
+      0.92,
+    )
+    stream = stream.concat(more)
+    return Math.max(0, stream.length - dataStart)
+  }
 
-  // Encode used exactly ceil(wireLen*8/BITS_PER_SLOT) slots; tail silence may add a few extras.
+  let wireLen = -1
   let lastErr: Error | null = null
-  const tryFrom = dataAll.length
-  const tryTo = Math.max(1, dataAll.length - 24)
-  for (let n = tryFrom; n >= tryTo; n--) {
+  for (const probeBytes of [64, 128, 256, 512, 1024, 2048]) {
+    const need = Math.ceil((probeBytes * 8) / BITS_PER_SLOT)
     try {
-      const deinter = deinterleaveSlots(dataAll.slice(0, n), nonce)
-      const byteLen = Math.floor((n * BITS_PER_SLOT) / 8)
-      const probe = slotsToBytes(deinter, byteLen)
-      const wireLen = resolveWireLength(probe)
-      const needSlots = Math.ceil((wireLen * 8) / BITS_PER_SLOT)
-      if (needSlots > n) continue
-      const exact = deinterleaveSlots(dataAll.slice(0, needSlots), nonce)
-      onProgress?.({ phase: 'done', ratio: 0.95, message: 'Symbols recovered' })
-      return slotsToBytes(exact, wireLen)
+      const have = growDataSlots(need)
+      if (have < 1) throw new Error('No data symbols after sync')
+      const use = Math.min(need, have)
+      const byteLen = Math.min(probeBytes, Math.floor((use * BITS_PER_SLOT) / 8))
+      if (byteLen < 36) throw new Error('Header probe too short')
+      const probe = slotsToBytes(stream.slice(dataStart, dataStart + use), byteLen)
+      wireLen = resolveWireLength(probe)
+      break
     } catch (e) {
-      lastErr = e instanceof Error ? e : new Error('Demod failed')
+      lastErr = e instanceof Error ? e : new Error('Header probe failed')
     }
   }
-  throw lastErr ?? new Error('Could not read header from MP3')
+  if (wireLen < 0) {
+    throw lastErr ?? new Error('Could not read Acoustic Drop header from this WAV')
+  }
+
+  const needData = Math.ceil((wireLen * 8) / BITS_PER_SLOT)
+  const have = growDataSlots(needData)
+  if (have < needData) {
+    throw new Error(
+      `WAV too short for declared file (have ${have} symbols, need ${needData}). File may be truncated.`,
+    )
+  }
+  const dataSlots = stream.slice(dataStart, dataStart + needData)
+  onProgress?.({ phase: 'done', ratio: 0.95, message: 'Symbols recovered' })
+  return slotsToBytes(dataSlots, wireLen)
 }

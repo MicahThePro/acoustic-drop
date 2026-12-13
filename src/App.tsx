@@ -37,9 +37,8 @@ export default function App() {
 
       <footer className="footer">
         <p>
-          Protocol v6 packs scrambled file bytes into interleaved 8-carrier 4-FSK tones, then a PCM
-          WAV container (reliable long-file decode). Casual inspection cannot recover the payload;
-          our decoder round-trips exact bytes.
+          Protocol v7 packs scrambled file bytes into 8-carrier 4-FSK tones inside a PCM WAV.
+          Casual inspection cannot recover the payload; our decoder round-trips exact bytes.
         </p>
       </footer>
     </div>

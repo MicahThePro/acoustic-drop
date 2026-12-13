@@ -4,7 +4,7 @@ Offline web app that hides **any file** inside a **WAV of machine tones** (not s
 
 ## How it works
 
-Protocol **v6** builds a framed wire buffer (`magic | version | nonce | filename | mime | size | CRC`, then chunked scrambled payload with per-chunk CRC). Bytes are packed into **8 parallel 4-FSK carriers** (16 bits / 20 ms slot, nonce-shuffled tone map + slot interleave + XOR scramble). PCM is packed into a standard **16-bit mono WAV** so decode never depends on browser `decodeAudioData` / lamejs (which broke on multi-minute MP3s).
+Protocol **v7** builds a framed wire buffer (`magic | version | nonce | filename | mime | size | CRC`, then chunked scrambled payload with per-chunk CRC). Bytes are packed into **8 parallel 4-FSK carriers** (16 bits / 20 ms slot, nonce-shuffled tone map + XOR scramble). PCM is packed into a standard **16-bit mono WAV** so decode never depends on browser `decodeAudioData` / lamejs.
 
 Casual inspection hears opaque multi-tone hash; recovery requires this demodulator and descrambler. Round-trip is exact for our decoder.
 

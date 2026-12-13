@@ -1,8 +1,8 @@
 import { crc32 } from './crc32'
 
-/** Acoustic Drop v6 — obfuscated multi-carrier file↔MP3 modem (download-only). */
+/** Acoustic Drop v7 — obfuscated multi-carrier file↔WAV modem (download-only). */
 export const SAMPLE_RATE = 44100
-export const VERSION = 6
+export const VERSION = 7
 export const MAGIC = new Uint8Array([0xad, 0xd0, 0xf1, 0x6e])
 export const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 1 GiB
 /** Must fit in the uint16 chunk length field (max 65535). */
@@ -100,9 +100,15 @@ export function buildHeader(meta: FileMeta): Uint8Array {
 export function parseHeader(bytes: Uint8Array): { meta: FileMeta; headerLen: number } {
   if (bytes.length < 4 + 1 + 1 + 16 + 2 + 2 + 4 + 4) throw new Error('Header too short')
   for (let i = 0; i < 4; i++) {
-    if (bytes[i] !== MAGIC[i]) throw new Error('Bad magic — not an Acoustic Drop MP3')
+    if (bytes[i] !== MAGIC[i]) {
+      throw new Error('Bad magic — not an Acoustic Drop WAV (re-encode with the current app)')
+    }
   }
-  if (bytes[4] !== VERSION) throw new Error(`Unsupported version ${bytes[4]}`)
+  if (bytes[4] !== VERSION) {
+    throw new Error(
+      `Unsupported Acoustic Drop version ${bytes[4]} (need v${VERSION}). Re-encode with the current app.`,
+    )
+  }
   const nonce = bytes.slice(6, 22)
   let o = 22
   const nameLen = ((bytes[o]! << 8) | bytes[o + 1]!) >>> 0
@@ -235,7 +241,7 @@ export function randomNonce(): Uint8Array {
 }
 
 /**
- * Fixed public nonce for tone-map / interleave (needed before header parse).
+ * Fixed public nonce for tone-map (needed before header parse).
  * Per-file secrecy for casual inspection comes from the random header nonce
  * used to scramble payload bytes.
  */
