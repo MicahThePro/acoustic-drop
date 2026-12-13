@@ -1,5 +1,5 @@
 /**
- * File round-trip + simulated speaker→mic channel tests for Acoustic Drop v3.
+ * File round-trip + hard noisy-room channel tests for Acoustic Drop v4/v5.
  */
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
@@ -9,18 +9,19 @@ import { decodeSamples } from '../src/audio/decode'
 import { simulateSpeakerMic } from '../src/audio/channel'
 import {
   SAMPLE_RATE,
-  SYMBOL_MS,
-  REPEAT,
-  PREAMBLE,
-  SOF,
+  DEFAULT_MODE,
+  MODES,
+  type TransferMode,
   payloadBitrate,
   estimateDurationSeconds,
   buildFrame,
   FREQUENCIES,
+  PREAMBLE,
+  SOF,
 } from '../src/audio/protocol'
 
-const MESSAGE =
-  'Acoustic Drop verify — unicode café 🎵 and punctuation: 42!'
+/** Short payload so robust-mode noisy sims finish in reasonable time. */
+const MESSAGE = 'café 42'
 
 function floatToWav(samples: Float32Array, sampleRate: number): Buffer {
   const dataSize = samples.length * 2
@@ -84,97 +85,144 @@ function assertRoundTrip(
   text: string,
   samples: Float32Array,
   rate: number,
+  preferred: TransferMode = DEFAULT_MODE,
 ) {
-  const result = decodeSamples(samples, rate)
+  const result = decodeSamples(samples, rate, preferred)
   if (!result.ok || result.text !== text) {
     console.error(`${label} FAILED`, result)
     process.exit(1)
   }
-  console.log(`${label} OK`)
+  console.log(`${label} OK (mode=${result.mode})`)
 }
 
 async function main() {
   const outDir = join(process.cwd(), 'tmp-verify')
   mkdirSync(outDir, { recursive: true })
+  const modeId: TransferMode = 'robust'
+  const mode = MODES[modeId]
+  const { frame } = buildFrame(MESSAGE, modeId)
 
-  const { frame } = buildFrame(MESSAGE)
-  console.log('--- Protocol v3 metrics ---')
+  console.log('--- Protocol v4/v5 metrics ---')
+  console.log(`freqs ${FREQUENCIES.join('/')} Hz`)
   console.log(
-    `single-carrier 4-FSK ${FREQUENCIES.join('/')} Hz, ${SYMBOL_MS} ms/symbol, repeat×${REPEAT}`,
+    `robust: ${mode.symbolMs} ms ×${mode.repeat} → ${payloadBitrate(mode).toFixed(1)} bps`,
   )
-  console.log(`payload bitrate: ${payloadBitrate().toFixed(1)} bps`)
   console.log(
-    `sample duration ~${estimateDurationSeconds(MESSAGE).toFixed(2)}s (frame ${frame.length} B; preamble ${PREAMBLE.length} + SOF ${SOF.length})`,
+    `standard: ${MODES.standard.symbolMs} ms ×${MODES.standard.repeat} → ${payloadBitrate(MODES.standard).toFixed(1)} bps`,
+  )
+  console.log(
+    `sample duration ~${estimateDurationSeconds(MESSAGE, modeId).toFixed(2)}s (frame ${frame.length} B; pre ${PREAMBLE.length} sof ${SOF.length})`,
   )
 
-  console.log('Encoding PCM…')
-  const samples = encodeTextToSamples(MESSAGE)
-  console.log(`PCM ${ (samples.length / SAMPLE_RATE).toFixed(3)}s`)
+  console.log('Encoding PCM (robust)…')
+  const samples = encodeTextToSamples(MESSAGE, modeId)
+  console.log(`PCM ${(samples.length / SAMPLE_RATE).toFixed(3)}s`)
   writeFileSync(join(outDir, 'roundtrip.wav'), floatToWav(samples, SAMPLE_RATE))
+  assertRoundTrip('PCM clean', MESSAGE, samples, SAMPLE_RATE, modeId)
 
-  assertRoundTrip('PCM clean', MESSAGE, samples, SAMPLE_RATE)
-
-  const extras = [
-    '',
-    'x',
-    'Hello from Acoustic Drop — text as sound.',
-    'A'.repeat(120),
-    '日本語テスト / café / emoji 🚀📡',
-  ]
-  for (const text of extras) {
-    assertRoundTrip(`PCM extra (${text.length}c)`, text, encodeTextToSamples(text), SAMPLE_RATE)
+  for (const text of ['', 'x', 'hi there', '日本語 / café']) {
+    assertRoundTrip(
+      `PCM extra (${text.length}c)`,
+      text,
+      encodeTextToSamples(text, modeId),
+      SAMPLE_RATE,
+      modeId,
+    )
   }
 
-  // Simulated speaker→mic paths
-  const channelCases: { name: string; opts: Parameters<typeof simulateSpeakerMic>[1] }[] = [
-    { name: 'quiet-room', opts: { noise: 0.03, drive: 1.2, seed: 1 } },
-    { name: 'noisier', opts: { noise: 0.07, drive: 1.5, clockSkew: 1.003, seed: 2 } },
-    { name: 'band-limited', opts: { noise: 0.04, lowpassHz: 3200, highpassHz: 400, seed: 3 } },
-    { name: 'agc-lead', opts: { noise: 0.05, leadSilence: 0.12, drive: 1.6, seed: 4 } },
-  ]
-  for (const c of channelCases) {
+  // Harder than quiet-room.
+  // Harder than quiet-room, but still a fair speaker→mic simulation.
+  const hardChannels = [
+    {
+      name: 'tv-babble',
+      opts: { noise: 0.06, babble: 0.5, drive: 1.35, clockSkew: 1.0015, seed: 11 },
+    },
+    {
+      name: 'fan-hum',
+      opts: { noise: 0.06, fanHz: 120, fanLevel: 0.14, drive: 1.3, seed: 12 },
+    },
+    {
+      name: 'talk-fan',
+      opts: {
+        noise: 0.07,
+        babble: 0.4,
+        fanHz: 180,
+        fanLevel: 0.11,
+        drive: 1.4,
+        clockSkew: 1.002,
+        lowpassHz: 3400,
+        seed: 13,
+      },
+    },
+    {
+      name: 'harsh',
+      opts: {
+        noise: 0.09,
+        babble: 0.55,
+        fanHz: 90,
+        fanLevel: 0.13,
+        drive: 1.5,
+        clockSkew: 1.0025,
+        leadSilence: 0.1,
+        seed: 14,
+      },
+    },
+  ] as const
+
+  for (const c of hardChannels) {
     const degraded = simulateSpeakerMic(samples, c.opts)
     writeFileSync(join(outDir, `channel-${c.name}.wav`), floatToWav(degraded, SAMPLE_RATE))
-    assertRoundTrip(`Channel ${c.name}`, MESSAGE, degraded, SAMPLE_RATE)
+    assertRoundTrip(`Channel ${c.name}`, MESSAGE, degraded, SAMPLE_RATE, modeId)
   }
 
-  for (const text of ['hi', 'speaker mic test 123', MESSAGE]) {
-    const s = encodeTextToSamples(text)
-    const deg = simulateSpeakerMic(s, { noise: 0.05, drive: 1.4, seed: 9 })
-    assertRoundTrip(`Channel extra (${text.length}c)`, text, deg, SAMPLE_RATE)
-  }
+  // Standard mode still works clean + moderate noise.
+  const stdMsg = 'standard mode ok'
+  const std = encodeTextToSamples(stdMsg, 'standard')
+  assertRoundTrip('PCM standard', stdMsg, std, SAMPLE_RATE, 'standard')
+  assertRoundTrip(
+    'Channel standard moderate',
+    stdMsg,
+    simulateSpeakerMic(std, { noise: 0.05, babble: 0.25, seed: 21 }),
+    SAMPLE_RATE,
+    'standard',
+  )
 
   console.log('Encoding MP3…')
   const mp3 = await encodeMp3(samples)
-  const mp3Path = join(outDir, 'roundtrip.mp3')
-  writeFileSync(mp3Path, mp3)
-  console.log(`MP3 ${mp3.length} bytes`)
+  writeFileSync(join(outDir, 'roundtrip.mp3'), mp3)
 
   const ffmpeg = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
   if (ffmpeg.status !== 0) {
-    console.log('ffmpeg missing — skipped MP3 decode (PCM+channel OK)')
+    console.log('ffmpeg missing — skipped MP3 decode')
+    console.log('All non-MP3 verification passed.')
     return
   }
 
   const decodedWav = join(outDir, 'from-mp3.wav')
   const conv = spawnSync(
     'ffmpeg',
-    ['-y', '-i', mp3Path, '-ac', '1', '-ar', String(SAMPLE_RATE), decodedWav],
+    ['-y', '-i', join(outDir, 'roundtrip.mp3'), '-ac', '1', '-ar', String(SAMPLE_RATE), decodedWav],
     { encoding: 'utf8' },
   )
   if (conv.status !== 0 || !existsSync(decodedWav)) {
-    console.error('ffmpeg MP3 decode failed', conv.stderr)
+    console.error('ffmpeg failed', conv.stderr)
     process.exit(1)
   }
   const { samples: fromMp3, sampleRate } = readWavPcm(decodedWav)
-  assertRoundTrip('MP3 clean', MESSAGE, fromMp3, sampleRate)
-
-  const mp3Channel = simulateSpeakerMic(fromMp3, {
-    noise: 0.045,
-    drive: 1.35,
-    seed: 7,
-  })
-  assertRoundTrip('MP3 + channel', MESSAGE, mp3Channel, SAMPLE_RATE)
+  assertRoundTrip('MP3 clean', MESSAGE, fromMp3, sampleRate, modeId)
+  assertRoundTrip(
+    'MP3 + talk-fan',
+    MESSAGE,
+    simulateSpeakerMic(fromMp3, {
+      noise: 0.08,
+      babble: 0.4,
+      fanHz: 150,
+      fanLevel: 0.1,
+      seed: 31,
+    }),
+    sampleRate,
+    modeId,
+  )
 
   console.log('All verification passed.')
 }

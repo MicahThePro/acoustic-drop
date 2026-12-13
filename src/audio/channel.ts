@@ -1,18 +1,17 @@
 import { SAMPLE_RATE } from './protocol'
 
 export type ChannelOpts = {
-  /** Additive white Gaussian noise relative to RMS (0 = clean). */
   noise?: number
-  /** Soft clip drive (>1 adds speaker-like distortion). */
   drive?: number
-  /** Mild band-limit (biquad-ish one-pole LPF cutoff Hz). */
   lowpassHz?: number
-  /** One-pole HPF to mimic mic rumble filter. */
   highpassHz?: number
-  /** Fractional sample clock skew (e.g. 1.002). */
   clockSkew?: number
-  /** Extra leading silence (seconds) as if AGC was adjusting. */
   leadSilence?: number
+  /** Extra continuous interferer (fan-like narrow noise). */
+  fanHz?: number
+  fanLevel?: number
+  /** Broadband “TV/talk” babble bursts. */
+  babble?: number
   seed?: number
 }
 
@@ -28,15 +27,14 @@ function mulberry32(seed: number) {
 }
 
 function gauss(rand: () => number): number {
-  // Box-Muller
   const u = Math.max(1e-9, rand())
   const v = rand()
   return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v)
 }
 
 /**
- * Approximate a quiet-room speaker→mic path for offline testing:
- * band-limit, noise, soft clip, mild clock skew, AGC-ish lead-in.
+ * Approximate a real room path: band-limit, soft clip, clock skew,
+ * fan tone, and intermittent babble-like noise.
  */
 export function simulateSpeakerMic(
   input: Float32Array,
@@ -49,11 +47,13 @@ export function simulateSpeakerMic(
     highpassHz = 300,
     clockSkew = 1.0015,
     leadSilence = 0.05,
+    fanHz = 0,
+    fanLevel = 0,
+    babble = 0,
     seed = 42,
   } = opts
   const rand = mulberry32(seed)
 
-  // Clock skew via resample.
   const skewedLen = Math.floor(input.length / clockSkew)
   const skewed = new Float32Array(skewedLen)
   for (let i = 0; i < skewedLen; i++) {
@@ -64,7 +64,6 @@ export function simulateSpeakerMic(
     skewed[i] = input[i0]! * (1 - t) + input[i1]! * t
   }
 
-  // One-pole HPF + LPF.
   const hp = Math.exp((-2 * Math.PI * highpassHz) / SAMPLE_RATE)
   const lp = Math.exp((-2 * Math.PI * lowpassHz) / SAMPLE_RATE)
   let hpPrev = 0
@@ -87,9 +86,27 @@ export function simulateSpeakerMic(
     filtered.length + Math.floor(SAMPLE_RATE * leadSilence),
   )
   const offset = Math.floor(SAMPLE_RATE * leadSilence)
+  let babbleEnv = 0
   for (let i = 0; i < filtered.length; i++) {
     let v = (filtered[i]! / rms) * 0.35
-    // Soft clip (speaker/mic nonlinearity)
+
+    if (fanHz > 0 && fanLevel > 0) {
+      v += fanLevel * Math.sin((2 * Math.PI * fanHz * i) / SAMPLE_RATE)
+      // Slight modulation so it isn't a perfect sinusoid.
+      v += fanLevel * 0.35 * gauss(rand) * Math.sin((2 * Math.PI * (fanHz * 0.5) * i) / SAMPLE_RATE)
+    }
+
+    // Intermittent babble bursts (TV/talk), not a constant noise floor.
+    if (babble > 0) {
+      if (rand() > 0.993) babbleEnv = 0.6 + rand() * 0.8
+      babbleEnv *= 0.991
+      if (babbleEnv > 0.05) {
+        v += babbleEnv * babble * gauss(rand)
+      } else {
+        v += babble * 0.04 * gauss(rand)
+      }
+    }
+
     v = Math.tanh(v * drive)
     v += gauss(rand) * noise * 0.35
     out[offset + i] = Math.max(-1, Math.min(1, v))

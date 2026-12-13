@@ -1,7 +1,8 @@
 import {
   FREQUENCIES,
   SAMPLE_RATE,
-  SAMPLES_PER_SYMBOL,
+  DEFAULT_MODE,
+  type TransferMode,
   buildFrame,
   fullSymbolStream,
 } from './protocol'
@@ -17,32 +18,34 @@ function raisedCosine(i: number, n: number, ramp: number): number {
   return 1
 }
 
-/** Synthesize mono PCM (−1..1) for robust single-carrier 4-FSK. */
-export function encodeTextToSamples(text: string): Float32Array {
-  const { frame } = buildFrame(text)
-  const symbols = fullSymbolStream(frame)
-  // Longer ramps reduce clicks and help after speaker→mic / MP3.
-  const ramp = Math.min(160, Math.floor(SAMPLES_PER_SYMBOL / 5))
-  const total = symbols.length * SAMPLES_PER_SYMBOL
-  const samples = new Float32Array(total)
+/** Synthesize mono PCM (−1..1). Defaults to robust mode for real rooms. */
+export function encodeTextToSamples(
+  text: string,
+  modeId: TransferMode = DEFAULT_MODE,
+): Float32Array {
+  const { frame, mode } = buildFrame(text, modeId)
+  const symbols = fullSymbolStream(frame, mode)
+  const sps = mode.samplesPerSymbol
+  const ramp = Math.min(220, Math.floor(sps / 4))
+  const samples = new Float32Array(symbols.length * sps)
   let phase = 0
-  const amp = 0.78
+  const amp = 0.82
 
   for (let s = 0; s < symbols.length; s++) {
     const freq = FREQUENCIES[symbols[s]!]!
     const omega = (2 * Math.PI * freq) / SAMPLE_RATE
-    const offset = s * SAMPLES_PER_SYMBOL
-    for (let i = 0; i < SAMPLES_PER_SYMBOL; i++) {
-      const env = raisedCosine(i, SAMPLES_PER_SYMBOL, ramp)
+    const offset = s * sps
+    for (let i = 0; i < sps; i++) {
+      const env = raisedCosine(i, sps, ramp)
       samples[offset + i] = Math.sin(phase) * env * amp
       phase += omega
       if (phase > Math.PI * 2) phase -= Math.PI * 2
     }
   }
 
-  // Lead-in silence for AGC + short tail so last symbols aren't clipped.
-  const lead = Math.floor(SAMPLE_RATE * 0.08)
-  const tail = Math.floor(SAMPLE_RATE * 0.12)
+  // Longer lead-in so phone AGC / noise gates settle before the preamble.
+  const lead = Math.floor(SAMPLE_RATE * 0.15)
+  const tail = Math.floor(SAMPLE_RATE * 0.15)
   const out = new Float32Array(lead + samples.length + tail)
   out.set(samples, lead)
   return out
@@ -61,8 +64,11 @@ export function samplesToAudioBuffer(
   return buffer
 }
 
-export async function encodeTextToAudioBuffer(text: string): Promise<AudioBuffer> {
-  const samples = encodeTextToSamples(text)
+export async function encodeTextToAudioBuffer(
+  text: string,
+  modeId: TransferMode = DEFAULT_MODE,
+): Promise<AudioBuffer> {
+  const samples = encodeTextToSamples(text, modeId)
   const offline = new OfflineAudioContext(1, samples.length, SAMPLE_RATE)
   return samplesToAudioBuffer(samples, offline)
 }

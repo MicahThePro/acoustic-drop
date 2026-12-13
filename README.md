@@ -4,15 +4,22 @@ Offline-first web app that transfers **text through sound** — not speech. Type
 
 ## How encoding works
 
-Acoustic Drop **v3** frames UTF-8 text as `magic | version | length | payload | CRC-32`, then modulates with **single-carrier 4-FSK** in the mid band (1700 / 2100 / 2500 / 2900 Hz, 55 ms/symbol). A long preamble settles AGC and locks sync; each data symbol is sent **twice** and score-voted before CRC verification. This favors quiet-room speaker→mic reliability over maximum bitrate (machine audio, not TTS).
+Acoustic Drop **v4/v5** frames UTF-8 as `magic | version | length | payload | CRC-32`, then modulates with **single-carrier 4-FSK** in the mid band (1500 / 2000 / 2500 / 3000 Hz).
+
+| Mode | Version | Symbol | Repeat | Use when |
+|------|---------|--------|--------|----------|
+| **Robust** (default) | 5 | 110 ms | ×5 | TV, talk, fan, real rooms |
+| Standard | 4 | 80 ms | ×3 | Quieter rooms / shorter audio |
+
+A long preamble settles AGC and locks sync. The decoder band-limits to the tone region, uses percentile AGC, estimates a noise floor per symbol, **rejects weak sync** instead of CRC-spamming, tracks timing (early-late), and score-votes repeated symbols. Machine audio (ggwave-style), not TTS.
 
 ## Features
 
-- Encode typed/pasted text → play through speakers or download MP3 (`@breezystack/lamejs`)
-- Decode from uploaded audio (MP3/WAV/etc.), drag-and-drop, or microphone listen
-- Framing + CRC-32 + 2× symbol repetition
-- Service worker / PWA caching for offline use after first load
-- No server round-trips for encode/decode; processing stays on-device
+- Encode → play or download MP3 (`@breezystack/lamejs`)
+- Decode from upload, drag-and-drop, or microphone
+- Robust / Standard transfer modes
+- Framing + CRC-32 + multi-repeat FEC
+- PWA offline after first load
 
 ## Run locally
 
@@ -21,26 +28,22 @@ npm install
 npm run dev
 ```
 
-Production build and preview:
-
 ```bash
 npm run build
 npm run preview
 ```
 
-## Verify round-trip
+## Verify
 
 ```bash
 npx --yes tsx scripts/verify-roundtrip.ts
 ```
 
-Checks clean PCM, MP3 (via ffmpeg), and simulated speaker→mic channels (noise, band-limit, soft-clip, clock skew).
+Includes clean PCM/MP3 plus hard channel sims (TV babble, fan hum, talk+fan).
 
 ## GitHub Pages
 
-Project Pages URL: `https://micahthepro.github.io/acoustic-drop/`
-
-Vite `base` is `/acoustic-drop/`. Deploy workflow: `.github/workflows/deploy-pages.yml`.
+`https://micahthepro.github.io/acoustic-drop/`
 
 ## Stack
 

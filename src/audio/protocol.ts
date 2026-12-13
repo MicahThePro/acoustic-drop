@@ -1,51 +1,94 @@
 import { crc32 } from './crc32'
 
 /**
- * Acoustic Drop modem v3 — robust single-carrier 4-FSK for speaker→mic.
+ * Acoustic Drop modem v4 — noise-hardened single-carrier 4-FSK.
  *
- * Prefer correctness over speed: mid-band tones, longer symbols, strong preamble,
- * and 2× symbol repetition (majority/best-score) before CRC.
+ * Default "standard" mode is already slow/redundant for real rooms.
+ * "Robust" mode further lengthens symbols and repeats for TV/talk/fan noise.
  */
 export const SAMPLE_RATE = 44100
-/** Symbol duration (ms). Longer = better SNR for quiet-room speaker→mic. */
-export const SYMBOL_MS = 55
-export const SAMPLES_PER_SYMBOL = Math.round((SAMPLE_RATE * SYMBOL_MS) / 1000)
 
-/**
- * Single 4-FSK constellation in the phone-speaker/mic sweet spot.
- * 400 Hz spacing keeps Goertzel bins separable after mild band-limiting.
- */
-export const FREQUENCIES = [1700, 2100, 2500, 2900] as const
-
-/** v3 is single-carrier; keep CARRIERS shape for any shared helpers. */
-export const CARRIERS: readonly (readonly number[])[] = [FREQUENCIES]
-export const CARRIER_COUNT = 1
-/** Raw bits per air symbol before repetition. */
-export const BITS_PER_SYMBOL = 2
-/** Each data symbol is sent this many times. */
-export const REPEAT = 2
-/** Effective payload bitrate (bits/sec) after repetition. */
-export const BITS_PER_SLOT = BITS_PER_SYMBOL / REPEAT
+/** Mid-band tones with 500 Hz spacing (better noise immunity than tight packs). */
+export const FREQUENCIES = [1500, 2000, 2500, 3000] as const
 
 export const MAGIC = new Uint8Array([0xad, 0xd0])
-export const VERSION = 3
+export const MAX_PAYLOAD = 4096
 
-/**
- * Long alternating preamble for AGC settle + sync lock
- * (single-carrier symbol values 0–3).
- */
+export type TransferMode = 'standard' | 'robust'
+
+export type ModeConfig = {
+  version: number
+  id: TransferMode
+  symbolMs: number
+  samplesPerSymbol: number
+  repeat: number
+  /** Min preamble probe matches (of probeLen). */
+  minProbeMatches: number
+  /** Min average tone-dominance score over the probe. */
+  minProbeScore: number
+  /** Min best/noise-floor ratio for a symbol to count as a tone. */
+  minToneMargin: number
+  label: string
+}
+
+function samplesFor(ms: number): number {
+  return Math.round((SAMPLE_RATE * ms) / 1000)
+}
+
+export const MODES: Record<TransferMode, ModeConfig> = {
+  /** Real-room default — slower than v3, more FEC. */
+  standard: {
+    version: 4,
+    id: 'standard',
+    symbolMs: 80,
+    samplesPerSymbol: samplesFor(80),
+    repeat: 3,
+    minProbeMatches: 11,
+    minProbeScore: 1.8,
+    minToneMargin: 1.5,
+    label: 'Standard (noisy rooms)',
+  },
+  /** Ultra-conservative for TV / talk / fan. */
+  robust: {
+    version: 5,
+    id: 'robust',
+    symbolMs: 110,
+    samplesPerSymbol: samplesFor(110),
+    repeat: 5,
+    minProbeMatches: 12,
+    minProbeScore: 2.0,
+    minToneMargin: 1.6,
+    label: 'Robust (TV / talk / fan)',
+  },
+}
+
+export const DEFAULT_MODE: TransferMode = 'robust'
+
+/** Long preamble for AGC settle + sync (shared pattern; timing is mode-specific). */
 export const PREAMBLE: number[] = [
-  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 0, 3, 1, 2,
+  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0,
+  0, 3, 1, 2, 0, 3, 1, 2,
 ]
 
-/** Unique start-of-frame marker (not repeated). */
 export const SOF: number[] = [0, 0, 3, 3, 1, 2, 1, 2, 2, 1, 3, 0]
 
-export const MAX_PAYLOAD = 4096
+export const PROBE_LEN = 16
+
+export function modeByVersion(version: number): ModeConfig | null {
+  for (const m of Object.values(MODES)) {
+    if (m.version === version) return m
+  }
+  return null
+}
+
+export function getMode(id: TransferMode = DEFAULT_MODE): ModeConfig {
+  return MODES[id]
+}
 
 export type FrameBuildResult = {
   frame: Uint8Array
   payloadBytes: number
+  mode: ModeConfig
 }
 
 export function textToUtf8(text: string): Uint8Array {
@@ -56,8 +99,11 @@ export function utf8ToText(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 }
 
-/** Build wire frame: magic | version | len(u16 BE) | payload | crc32(u32 BE). */
-export function buildFrame(text: string): FrameBuildResult {
+export function buildFrame(
+  text: string,
+  modeId: TransferMode = DEFAULT_MODE,
+): FrameBuildResult {
+  const mode = getMode(modeId)
   const payload = textToUtf8(text)
   if (payload.length > MAX_PAYLOAD) {
     throw new Error(`Text too long (max ${MAX_PAYLOAD} bytes UTF-8)`)
@@ -65,7 +111,7 @@ export function buildFrame(text: string): FrameBuildResult {
   const header = new Uint8Array(2 + 1 + 2 + payload.length)
   header[0] = MAGIC[0]!
   header[1] = MAGIC[1]!
-  header[2] = VERSION
+  header[2] = mode.version
   header[3] = (payload.length >> 8) & 0xff
   header[4] = payload.length & 0xff
   header.set(payload, 5)
@@ -76,18 +122,22 @@ export function buildFrame(text: string): FrameBuildResult {
   frame[header.length + 1] = (sum >>> 16) & 0xff
   frame[header.length + 2] = (sum >>> 8) & 0xff
   frame[header.length + 3] = sum & 0xff
-  return { frame, payloadBytes: payload.length }
+  return { frame, payloadBytes: payload.length, mode }
 }
 
-export function parseFrame(frame: Uint8Array): string {
+export function parseFrame(frame: Uint8Array, expectedVersion?: number): string {
   if (frame.length < 2 + 1 + 2 + 4) {
     throw new Error('Frame too short')
   }
   if (frame[0] !== MAGIC[0] || frame[1] !== MAGIC[1]) {
     throw new Error('Bad magic')
   }
-  if (frame[2] !== VERSION) {
-    throw new Error(`Unsupported version ${frame[2]}`)
+  const version = frame[2]!
+  if (expectedVersion != null && version !== expectedVersion) {
+    throw new Error(`Version mismatch (got ${version}, expected ${expectedVersion})`)
+  }
+  if (!modeByVersion(version)) {
+    throw new Error(`Unsupported protocol version ${version}`)
   }
   const len = ((frame[3]! << 8) | frame[4]!) >>> 0
   if (len > MAX_PAYLOAD) {
@@ -104,14 +154,12 @@ export function parseFrame(frame: Uint8Array): string {
       (frame[5 + len + 2]! << 8) |
       frame[5 + len + 3]!) >>>
     0
-  const expect = crc32(header)
-  if (got !== expect) {
+  if (got !== crc32(header)) {
     throw new Error('CRC mismatch')
   }
   return utf8ToText(frame.subarray(5, 5 + len))
 }
 
-/** Bytes → 2-bit symbols (MSB first). */
 export function bytesToSymbols(bytes: Uint8Array): number[] {
   const symbols: number[] = []
   for (let i = 0; i < bytes.length; i++) {
@@ -137,28 +185,35 @@ export function symbolsToBytes(symbols: number[]): Uint8Array {
   return out
 }
 
-/** Expand each data symbol by REPEAT (preamble/SOF stay unrepeated). */
-export function withRepetition(symbols: number[]): number[] {
+export function withRepetition(symbols: number[], repeat: number): number[] {
   const out: number[] = []
   for (const s of symbols) {
-    for (let r = 0; r < REPEAT; r++) out.push(s)
+    for (let r = 0; r < repeat; r++) out.push(s)
   }
   return out
 }
 
-/** Full air stream: preamble + SOF + repeated data symbols. */
-export function fullSymbolStream(frame: Uint8Array): number[] {
-  return [...PREAMBLE, ...SOF, ...withRepetition(bytesToSymbols(frame))]
+export function fullSymbolStream(frame: Uint8Array, mode: ModeConfig): number[] {
+  return [...PREAMBLE, ...SOF, ...withRepetition(bytesToSymbols(frame), mode.repeat)]
 }
 
-/** Nominal payload bitrate after repetition. */
-export function payloadBitrate(): number {
-  return (BITS_PER_SYMBOL * 1000) / (SYMBOL_MS * REPEAT)
+export function payloadBitrate(mode: ModeConfig = getMode()): number {
+  return (2 * 1000) / (mode.symbolMs * mode.repeat)
 }
 
-export function estimateDurationSeconds(text: string, tailSeconds = 0.12): number {
-  const { frame } = buildFrame(text)
-  const dataSyms = frame.length * 4 * REPEAT
+export function estimateDurationSeconds(
+  text: string,
+  modeId: TransferMode = DEFAULT_MODE,
+  tailSeconds = 0.15,
+): number {
+  const { frame, mode } = buildFrame(text, modeId)
+  const dataSyms = frame.length * 4 * mode.repeat
   const total = PREAMBLE.length + SOF.length + dataSyms
-  return (total * SAMPLES_PER_SYMBOL) / SAMPLE_RATE + tailSeconds
+  return (total * mode.samplesPerSymbol) / SAMPLE_RATE + tailSeconds
 }
+
+/** Back-compat aliases used by older helpers. */
+export const VERSION = MODES.robust.version
+export const SYMBOL_MS = MODES.robust.symbolMs
+export const SAMPLES_PER_SYMBOL = MODES.robust.samplesPerSymbol
+export const REPEAT = MODES.robust.repeat

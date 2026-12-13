@@ -238,6 +238,42 @@
   color: rgba(215, 243, 236, 0.75);
 }
 
+.mode-fieldset {
+  margin: 1rem 0 0;
+  padding: 0.85rem 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.mode-option {
+  display: flex;
+  gap: 0.65rem;
+  align-items: flex-start;
+  margin: 0.55rem 0;
+  color: var(--muted);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.mode-option.compact {
+  margin: 0 0 1rem;
+}
+
+.mode-option input {
+  margin-top: 0.2rem;
+}
+
+.mode-option strong {
+  color: var(--foam);
+  font-weight: 700;
+}
+
+.mode-eta {
+  margin: 0.35rem 0 0;
+  font-size: 0.88rem;
+  color: rgba(143, 179, 170, 0.85);
+}
+
 .text-input {
   width: 100%;
   resize: vertical;

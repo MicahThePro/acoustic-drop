@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { decodeArrayBuffer, decodeSamples } from '../audio/decode'
 import { startMicCapture, type MicSession } from '../audio/mic'
+import { DEFAULT_MODE, type TransferMode } from '../audio/protocol'
 
 type Phase = 'idle' | 'syncing' | 'decoding' | 'success' | 'failure'
 
 export function Decoder() {
   const [phase, setPhase] = useState<Phase>('idle')
-  const [status, setStatus] = useState('Upload audio, drop a file, or listen with the mic.')
+  const [status, setStatus] = useState(
+    'Upload audio, drop a file, or listen with the mic. Prefer Robust encoding in noisy rooms.',
+  )
   const [result, setResult] = useState('')
+  const [preferred, setPreferred] = useState<TransferMode>(DEFAULT_MODE)
   const [listening, setListening] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const micRef = useRef<MicSession | null>(null)
   const timerRef = useRef<number | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const preferredRef = useRef(preferred)
+  preferredRef.current = preferred
 
   const stopListen = useCallback(() => {
     if (timerRef.current != null) {
@@ -33,11 +39,11 @@ export function Decoder() {
     setResult('')
     try {
       const buf = await file.arrayBuffer()
-      const decoded = await decodeArrayBuffer(buf)
+      const decoded = await decodeArrayBuffer(buf, undefined, preferred)
       if (decoded.ok) {
         setPhase('success')
         setResult(decoded.text)
-        setStatus('Decoded successfully — exact text recovered locally.')
+        setStatus(`Decoded successfully (${decoded.mode} mode) — exact text recovered locally.`)
       } else {
         setPhase('failure')
         setStatus(decoded.message)
@@ -66,24 +72,25 @@ export function Decoder() {
 
       timerRef.current = window.setInterval(() => {
         const samples = session.getSamples()
-        if (samples.length < session.sampleRate * 0.8) {
+        // Need a longer buffer for robust-mode frames.
+        if (samples.length < session.sampleRate * 1.5) {
           setPhase('syncing')
-          setStatus('Syncing — waiting for preamble…')
+          setStatus('Syncing — waiting for a strong preamble…')
           return
         }
         setPhase('decoding')
         setStatus('Decoding captured audio…')
-        const decoded = decodeSamples(samples, session.sampleRate)
+        const decoded = decodeSamples(samples, session.sampleRate, preferredRef.current)
         if (decoded.ok) {
           setPhase('success')
           setResult(decoded.text)
-          setStatus('Live decode succeeded — exact text recovered locally.')
+          setStatus(`Live decode succeeded (${decoded.mode}) — exact text recovered locally.`)
           stopListen()
         } else {
           setPhase('syncing')
           setStatus(`Listening… ${decoded.message}`)
         }
-      }, 700)
+      }, 900)
     } catch (e) {
       setPhase('failure')
       setStatus(
@@ -111,6 +118,15 @@ export function Decoder() {
           From an MP3/WAV upload, drag-and-drop, or live microphone capture.
         </p>
       </div>
+
+      <label className="mode-option compact">
+        <input
+          type="checkbox"
+          checked={preferred === 'robust'}
+          onChange={(e) => setPreferred(e.target.checked ? 'robust' : 'standard')}
+        />
+        <span>Prefer Robust mode when listening (tries both automatically)</span>
+      </label>
 
       <div
         className={`dropzone ${dragOver ? 'is-active' : ''}`}

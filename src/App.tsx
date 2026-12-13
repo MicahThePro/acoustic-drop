@@ -35,8 +35,8 @@ export default function App() {
 
       <footer className="footer">
         <p>
-          Acoustic Drop uses robust mid-band 4-FSK with framing, CRC, and repetition —
-          machine audio, not speech. Works after first load with no network.
+          Acoustic Drop defaults to Robust mode for real rooms (TV/talk/fan): slower
+          mid-band 4-FSK with heavy repetition. Machine audio, not speech — fully local.
         </p>
       </footer>
     </div>
