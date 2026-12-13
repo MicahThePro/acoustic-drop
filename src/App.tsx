@@ -35,8 +35,8 @@ export default function App() {
 
       <footer className="footer">
         <p>
-          Acoustic Drop uses parallel multi-carrier FSK with framing and CRC — machine
-          audio, not speech. Works after first load with no network.
+          Acoustic Drop uses robust mid-band 4-FSK with framing, CRC, and repetition —
+          machine audio, not speech. Works after first load with no network.
         </p>
       </footer>
     </div>

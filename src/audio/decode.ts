@@ -1,6 +1,5 @@
 import {
-  CARRIERS,
-  CARRIER_COUNT,
+  FREQUENCIES,
   SAMPLE_RATE,
   SAMPLES_PER_SYMBOL,
   PREAMBLE,
@@ -8,9 +7,9 @@ import {
   MAGIC,
   VERSION,
   MAX_PAYLOAD,
+  REPEAT,
   parseFrame,
-  slotsToFrame,
-  carrierSymbolsToByte,
+  symbolsToBytes,
 } from './protocol'
 
 function goertzelPower(
@@ -28,7 +27,11 @@ function goertzelPower(
   let s1 = 0
   let s2 = 0
   const end = Math.min(offset + length, samples.length)
-  for (let i = offset; i < end; i++) {
+  // Use middle 70% of the symbol to ignore ramp edges / ISI.
+  const skip = Math.floor(length * 0.15)
+  const from = Math.max(offset, offset + skip)
+  const to = Math.min(end, offset + length - skip)
+  for (let i = from; i < to; i++) {
     s0 = samples[i]! + coeff * s1 - s2
     s2 = s1
     s1 = s0
@@ -38,15 +41,17 @@ function goertzelPower(
   return real * real + imag * imag
 }
 
-function detectCarrierSymbol(
+export type SymbolDet = { symbol: number; score: number; offset: number }
+
+function detectSymbolAt(
   samples: Float32Array,
   offset: number,
   length: number,
   sampleRate: number,
-  carrier: number,
-): { symbol: number; score: number } {
-  const freqs = CARRIERS[carrier]!
-  const powers = freqs.map((f) => goertzelPower(samples, offset, length, f, sampleRate))
+): SymbolDet {
+  const powers = FREQUENCIES.map((f) =>
+    goertzelPower(samples, offset, length, f, sampleRate),
+  )
   let best = 0
   let second = 0
   for (let i = 1; i < powers.length; i++) {
@@ -60,41 +65,49 @@ function detectCarrierSymbol(
   return {
     symbol: best,
     score: powers[best]! / (powers[second]! + 1e-12),
+    offset,
   }
 }
 
-function detectSlot(
+/**
+ * Early-late gate: search ±radius around the predicted offset and keep the
+ * strongest tone dominance. Tracks mild clock skew over long frames.
+ */
+function detectSymbolTracked(
   samples: Float32Array,
-  offset: number,
+  predicted: number,
   length: number,
   sampleRate: number,
-): { symbols: number[]; score: number } {
-  const symbols: number[] = []
-  let score = 0
-  for (let c = 0; c < CARRIER_COUNT; c++) {
-    const det = detectCarrierSymbol(samples, offset, length, sampleRate, c)
-    symbols.push(det.symbol)
-    score += det.score
+  radius: number,
+): SymbolDet {
+  let best = detectSymbolAt(samples, predicted, length, sampleRate)
+  for (let d = 1; d <= radius; d++) {
+    for (const off of [predicted - d, predicted + d]) {
+      if (off < 0 || off + length > samples.length) continue
+      const det = detectSymbolAt(samples, off, length, sampleRate)
+      if (det.score > best.score) best = det
+    }
   }
-  return { symbols, score }
+  return best
 }
 
-function slotsEqual(a: number[], b: number[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
+/** Pick best of REPEAT consecutive detections (score-weighted). */
+function collapseRepeats(dets: SymbolDet[]): number {
+  const votes = [0, 0, 0, 0]
+  for (const d of dets) {
+    votes[d.symbol]! += d.score
   }
-  return true
+  let best = 0
+  for (let i = 1; i < 4; i++) {
+    if (votes[i]! > votes[best]!) best = i
+  }
+  return best
 }
 
-function matchSlotPattern(
-  stream: number[][],
-  start: number,
-  pattern: number[][],
-): boolean {
-  if (start + pattern.length > stream.length) return false
+function matchPattern(symbols: number[], start: number, pattern: number[]): boolean {
+  if (start + pattern.length > symbols.length) return false
   for (let i = 0; i < pattern.length; i++) {
-    if (!slotsEqual(stream[start + i]!, pattern[i]!)) return false
+    if (symbols[start + i] !== pattern[i]) return false
   }
   return true
 }
@@ -118,6 +131,26 @@ function resampleLinear(
   return out
 }
 
+/** Remove DC and normalize RMS — helps after AGC / mic gain swings. */
+function preprocess(samples: Float32Array): Float32Array {
+  let mean = 0
+  for (let i = 0; i < samples.length; i++) mean += samples[i]!
+  mean /= Math.max(1, samples.length)
+  let energy = 0
+  const out = new Float32Array(samples.length)
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]! - mean
+    out[i] = v
+    energy += v * v
+  }
+  const rms = Math.sqrt(energy / Math.max(1, samples.length)) || 1
+  const scale = 0.25 / rms
+  for (let i = 0; i < out.length; i++) {
+    out[i]! *= scale
+  }
+  return out
+}
+
 export type DecodeStatus =
   | { phase: 'idle' }
   | { phase: 'syncing'; progress: number }
@@ -130,128 +163,109 @@ export type DecodeResult =
   | { ok: false; message: string }
 
 /**
- * Decode Acoustic Drop v2 multi-carrier PCM.
- * Accepts any sample rate; resamples to modem rate.
+ * Decode Acoustic Drop v3 PCM (single-carrier 4-FSK + symbol repetition).
  */
 export function decodeSamples(
   raw: Float32Array,
   sampleRate: number = SAMPLE_RATE,
 ): DecodeResult {
-  const minSlots = PREAMBLE.length + SOF.length + 9
-  if (raw.length < SAMPLES_PER_SYMBOL * minSlots) {
+  if (raw.length < SAMPLES_PER_SYMBOL * (PREAMBLE.length + SOF.length + 20)) {
     return { ok: false, message: 'Audio too short to contain a frame' }
   }
 
-  const samples = resampleLinear(raw, sampleRate, SAMPLE_RATE)
-  const step = Math.max(4, Math.floor(SAMPLES_PER_SYMBOL / 20))
-  // Need room for preamble + SOF + minimum frame (9 bytes) after the sync offset.
-  const minAfterSync = PREAMBLE.length + SOF.length + 9
-  const searchEnd = samples.length - SAMPLES_PER_SYMBOL * minAfterSync
+  const samples = preprocess(resampleLinear(raw, sampleRate, SAMPLE_RATE))
+  const step = Math.max(4, Math.floor(SAMPLES_PER_SYMBOL / 24))
+  const minAfter = PREAMBLE.length + SOF.length + 9 * 4 * REPEAT
+  const searchEnd = samples.length - SAMPLES_PER_SYMBOL * minAfter
   if (searchEnd < 0) {
     return { ok: false, message: 'Could not find a sync pattern' }
   }
 
-  // Coarse search: match first 4 preamble slots exactly.
-  const probeLen = 4
+  const probeLen = 12
   let bestOffset = 0
   let bestScore = -Infinity
+  const trackRadius = Math.floor(SAMPLES_PER_SYMBOL / 6)
 
   for (let offset = 0; offset < searchEnd; offset += step) {
     let score = 0
-    let ok = true
+    let matches = 0
     for (let i = 0; i < probeLen; i++) {
-      const det = detectSlot(
+      const det = detectSymbolAt(
         samples,
         offset + i * SAMPLES_PER_SYMBOL,
         SAMPLES_PER_SYMBOL,
         SAMPLE_RATE,
       )
-      if (!slotsEqual(det.symbols, PREAMBLE[i]!)) {
-        ok = false
-        break
+      if (det.symbol === PREAMBLE[i]) {
+        matches++
+        score += det.score
       }
-      score += det.score
     }
-    if (ok && score > bestScore) {
+    if (matches >= probeLen - 1 && score > bestScore) {
       bestScore = score
       bestOffset = offset
     }
   }
 
-  if (bestScore < 0) {
-    for (let offset = 0; offset < searchEnd; offset += step) {
-      let score = 0
-      let matches = 0
-      for (let i = 0; i < probeLen; i++) {
-        const det = detectSlot(
-          samples,
-          offset + i * SAMPLES_PER_SYMBOL,
-          SAMPLES_PER_SYMBOL,
-          SAMPLE_RATE,
-        )
-        let carrierHits = 0
-        for (let c = 0; c < CARRIER_COUNT; c++) {
-          if (det.symbols[c] === PREAMBLE[i]![c]) carrierHits++
-        }
-        if (carrierHits === CARRIER_COUNT) {
-          matches++
-          score += det.score
-        } else if (carrierHits >= CARRIER_COUNT - 1) {
-          score += det.score * 0.5
-        }
-      }
-      if (matches >= probeLen - 1 && score > bestScore) {
-        bestScore = score
-        bestOffset = offset
-      }
-    }
-  }
-
-  if (bestScore < 2) {
+  if (bestScore < 1.5) {
     return {
       ok: false,
-      message: 'No Acoustic Drop signal found — try a quieter room or higher volume',
+      message: 'No Acoustic Drop signal found — raise volume or move closer in a quiet room',
     }
   }
 
-  // Refine timing around the coarse lock.
+  // Fine timing refine over full preamble.
   let refined = bestOffset
   let refinedScore = bestScore
-  const refineFrom = Math.max(0, bestOffset - step * 2)
-  const refineTo = bestOffset + step * 2
-  for (let offset = refineFrom; offset <= refineTo; offset++) {
+  for (
+    let offset = Math.max(0, bestOffset - step * 3);
+    offset <= bestOffset + step * 3;
+    offset++
+  ) {
     let score = 0
     let matches = 0
     for (let i = 0; i < PREAMBLE.length; i++) {
-      const det = detectSlot(
+      const det = detectSymbolAt(
         samples,
         offset + i * SAMPLES_PER_SYMBOL,
         SAMPLES_PER_SYMBOL,
         SAMPLE_RATE,
       )
-      if (slotsEqual(det.symbols, PREAMBLE[i]!)) {
+      if (det.symbol === PREAMBLE[i]) {
         matches++
         score += det.score
       }
     }
-    if (matches >= PREAMBLE.length - 1 && score > refinedScore) {
+    if (matches >= PREAMBLE.length - 3 && score > refinedScore) {
       refinedScore = score
       refined = offset
     }
   }
 
-  const stream: number[][] = []
-  const maxSlots = Math.floor((samples.length - refined) / SAMPLES_PER_SYMBOL)
-  for (let i = 0; i < maxSlots; i++) {
-    const off = refined + i * SAMPLES_PER_SYMBOL
-    if (off + SAMPLES_PER_SYMBOL > samples.length) break
-    stream.push(detectSlot(samples, off, SAMPLES_PER_SYMBOL, SAMPLE_RATE).symbols)
+  // Walk the air stream with timing tracking so clock skew does not accumulate.
+  const air: SymbolDet[] = []
+  let cursor = refined
+  const maxSymbols = Math.floor((samples.length - refined) / SAMPLES_PER_SYMBOL) + 8
+  for (let i = 0; i < maxSymbols; i++) {
+    if (cursor + SAMPLES_PER_SYMBOL > samples.length) break
+    const det = detectSymbolTracked(
+      samples,
+      Math.round(cursor),
+      SAMPLES_PER_SYMBOL,
+      SAMPLE_RATE,
+      trackRadius,
+    )
+    air.push(det)
+    // Advance by one nominal symbol from the locked sample position.
+    cursor = det.offset + SAMPLES_PER_SYMBOL
   }
 
+  const hard = air.map((d) => d.symbol)
+
   let sofAt = -1
-  for (let i = 0; i <= stream.length - SOF.length; i++) {
-    if (matchSlotPattern(stream, i, SOF)) {
-      if (i >= PREAMBLE.length - 2) {
+  for (let i = 0; i <= hard.length - SOF.length; i++) {
+    if (matchPattern(hard, i, SOF)) {
+      if (i >= PREAMBLE.length - 4) {
         sofAt = i
         break
       }
@@ -263,24 +277,35 @@ export function decodeSamples(
     return { ok: false, message: 'Synced tones but missing start-of-frame marker' }
   }
 
-  const dataSlots = stream.slice(sofAt + SOF.length)
-  if (dataSlots.length < 9) {
+  const dataAir = air.slice(sofAt + SOF.length)
+  if (dataAir.length < 9 * 4 * REPEAT) {
     return { ok: false, message: 'Frame truncated after sync' }
   }
 
-  // Header is 5 bytes = 5 slots.
+  const logical: number[] = []
+  for (let i = 0; i + REPEAT - 1 < dataAir.length; i += REPEAT) {
+    logical.push(collapseRepeats(dataAir.slice(i, i + REPEAT)))
+  }
+
+  if (logical.length < 20) {
+    return { ok: false, message: 'Failed to read frame header' }
+  }
+
   let headerBytes: Uint8Array
   try {
-    headerBytes = slotsToFrame(dataSlots.slice(0, 5))
+    headerBytes = symbolsToBytes(logical.slice(0, 20))
   } catch {
-    return { ok: false, message: 'Failed to read frame header' }
+    return { ok: false, message: 'Failed to demux frame header' }
   }
 
   if (headerBytes[0] !== MAGIC[0] || headerBytes[1] !== MAGIC[1]) {
     return { ok: false, message: 'Invalid frame magic after sync' }
   }
   if (headerBytes[2] !== VERSION) {
-    return { ok: false, message: `Unsupported protocol version ${headerBytes[2]}` }
+    return {
+      ok: false,
+      message: `Unsupported protocol version ${headerBytes[2]} (need v${VERSION})`,
+    }
   }
   const payloadLen = ((headerBytes[3]! << 8) | headerBytes[4]!) >>> 0
   if (payloadLen > MAX_PAYLOAD) {
@@ -288,24 +313,21 @@ export function decodeSamples(
   }
 
   const totalBytes = 5 + payloadLen + 4
-  if (dataSlots.length < totalBytes) {
+  const needLogical = totalBytes * 4
+  if (logical.length < needLogical) {
     return {
       ok: false,
-      message: `Incomplete frame (need ${totalBytes} slots, got ${dataSlots.length})`,
+      message: `Incomplete frame (need ${needLogical} symbols, got ${logical.length})`,
     }
   }
 
   let frame: Uint8Array
   try {
-    // Re-check each slot maps cleanly (throws on bad length).
-    for (let i = 0; i < totalBytes; i++) {
-      carrierSymbolsToByte(dataSlots[i]!)
-    }
-    frame = slotsToFrame(dataSlots.slice(0, totalBytes))
+    frame = symbolsToBytes(logical.slice(0, needLogical))
   } catch (e) {
     return {
       ok: false,
-      message: e instanceof Error ? e.message : 'Slot demux failed',
+      message: e instanceof Error ? e.message : 'Symbol demux failed',
     }
   }
 

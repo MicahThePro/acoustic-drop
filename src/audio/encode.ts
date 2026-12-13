@@ -1,10 +1,9 @@
 import {
-  CARRIERS,
-  CARRIER_COUNT,
+  FREQUENCIES,
   SAMPLE_RATE,
   SAMPLES_PER_SYMBOL,
   buildFrame,
-  fullSlotStream,
+  fullSymbolStream,
 } from './protocol'
 
 function raisedCosine(i: number, n: number, ramp: number): number {
@@ -18,41 +17,35 @@ function raisedCosine(i: number, n: number, ramp: number): number {
   return 1
 }
 
-/** Synthesize mono PCM (−1..1) with parallel multi-carrier tones. */
+/** Synthesize mono PCM (−1..1) for robust single-carrier 4-FSK. */
 export function encodeTextToSamples(text: string): Float32Array {
   const { frame } = buildFrame(text)
-  const slots = fullSlotStream(frame)
-  const ramp = Math.min(48, Math.floor(SAMPLES_PER_SYMBOL / 6))
-  const total = slots.length * SAMPLES_PER_SYMBOL
+  const symbols = fullSymbolStream(frame)
+  // Longer ramps reduce clicks and help after speaker→mic / MP3.
+  const ramp = Math.min(160, Math.floor(SAMPLES_PER_SYMBOL / 5))
+  const total = symbols.length * SAMPLES_PER_SYMBOL
   const samples = new Float32Array(total)
-  // Equal power across carriers; leave headroom for constructive peaks.
-  const amp = 0.55 / Math.sqrt(CARRIER_COUNT)
-  const phases = new Float64Array(CARRIER_COUNT)
+  let phase = 0
+  const amp = 0.78
 
-  for (let s = 0; s < slots.length; s++) {
-    const slot = slots[s]!
+  for (let s = 0; s < symbols.length; s++) {
+    const freq = FREQUENCIES[symbols[s]!]!
+    const omega = (2 * Math.PI * freq) / SAMPLE_RATE
     const offset = s * SAMPLES_PER_SYMBOL
-    const omegas = new Float64Array(CARRIER_COUNT)
-    for (let c = 0; c < CARRIER_COUNT; c++) {
-      const freq = CARRIERS[c]![slot[c]!]!
-      omegas[c] = (2 * Math.PI * freq) / SAMPLE_RATE
-    }
     for (let i = 0; i < SAMPLES_PER_SYMBOL; i++) {
       const env = raisedCosine(i, SAMPLES_PER_SYMBOL, ramp)
-      let sum = 0
-      for (let c = 0; c < CARRIER_COUNT; c++) {
-        sum += Math.sin(phases[c]!) * amp * env
-        phases[c]! += omegas[c]!
-        if (phases[c]! > Math.PI * 2) phases[c]! -= Math.PI * 2
-      }
-      samples[offset + i] = sum
+      samples[offset + i] = Math.sin(phase) * env * amp
+      phase += omega
+      if (phase > Math.PI * 2) phase -= Math.PI * 2
     }
   }
 
-  // Short silence so decoders settle / players don't clip the last slot.
-  const tail = new Float32Array(samples.length + Math.floor(SAMPLE_RATE * 0.05))
-  tail.set(samples, 0)
-  return tail
+  // Lead-in silence for AGC + short tail so last symbols aren't clipped.
+  const lead = Math.floor(SAMPLE_RATE * 0.08)
+  const tail = Math.floor(SAMPLE_RATE * 0.12)
+  const out = new Float32Array(lead + samples.length + tail)
+  out.set(samples, lead)
+  return out
 }
 
 export function samplesToAudioBuffer(

@@ -65,7 +65,7 @@ export function Encoder() {
         <p className="panel-kicker">Encode</p>
         <h2>Turn text into tones</h2>
         <p className="panel-lead">
-          Parallel multi-carrier FSK with framing and CRC — not speech. Play live or save an MP3.
+          Robust mid-band 4-FSK with framing, CRC, and symbol repetition — not speech.
         </p>
       </div>
 

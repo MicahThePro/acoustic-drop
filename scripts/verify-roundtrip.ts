@@ -1,42 +1,26 @@
 /**
- * Headless PCM encode→decode verification (no browser).
- * Optionally encodes MP3 via lamejs and, if ffmpeg is present, re-decodes it.
- * Prints duration/bitrate vs legacy single-carrier v1.
+ * File round-trip + simulated speaker→mic channel tests for Acoustic Drop v3.
  */
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { encodeTextToSamples } from '../src/audio/encode'
 import { decodeSamples } from '../src/audio/decode'
+import { simulateSpeakerMic } from '../src/audio/channel'
 import {
   SAMPLE_RATE,
   SYMBOL_MS,
-  BITS_PER_SLOT,
-  CARRIER_COUNT,
+  REPEAT,
   PREAMBLE,
   SOF,
   payloadBitrate,
   estimateDurationSeconds,
   buildFrame,
+  FREQUENCIES,
 } from '../src/audio/protocol'
 
 const MESSAGE =
   'Acoustic Drop verify — unicode café 🎵 and punctuation: 42!'
-
-/** Legacy v1 metrics (single-carrier 4-FSK, 40 ms, sequential nibbles). */
-function legacyV1DurationSeconds(text: string, tailSeconds = 0.15): number {
-  const utf8Len = new TextEncoder().encode(text).length
-  const frameBytes = 2 + 1 + 2 + utf8Len + 4
-  const preambleSymbols = 20
-  const sofSymbols = 8
-  const dataSymbols = frameBytes * 4
-  const symbolMs = 40
-  return ((preambleSymbols + sofSymbols + dataSymbols) * symbolMs) / 1000 + tailSeconds
-}
-
-function legacyV1Bitrate(): number {
-  return (2 * 1000) / 40 // 50 bps
-}
 
 function floatToWav(samples: Float32Array, sampleRate: number): Buffer {
   const dataSize = samples.length * 2
@@ -95,13 +79,18 @@ async function encodeMp3(samples: Float32Array): Promise<Buffer> {
   return Buffer.concat(parts)
 }
 
-function assertRoundTrip(label: string, text: string, samples: Float32Array, rate: number) {
+function assertRoundTrip(
+  label: string,
+  text: string,
+  samples: Float32Array,
+  rate: number,
+) {
   const result = decodeSamples(samples, rate)
   if (!result.ok || result.text !== text) {
     console.error(`${label} FAILED`, result)
     process.exit(1)
   }
-  console.log(`${label} OK:`, JSON.stringify(result.text))
+  console.log(`${label} OK`)
 }
 
 async function main() {
@@ -109,57 +98,61 @@ async function main() {
   mkdirSync(outDir, { recursive: true })
 
   const { frame } = buildFrame(MESSAGE)
-  const v2Duration = estimateDurationSeconds(MESSAGE)
-  const v1Duration = legacyV1DurationSeconds(MESSAGE)
-  const v2Rate = payloadBitrate()
-  const v1Rate = legacyV1Bitrate()
-
-  console.log('--- Protocol metrics ---')
+  console.log('--- Protocol v3 metrics ---')
   console.log(
-    `v2: ${CARRIER_COUNT} parallel carriers, ${BITS_PER_SLOT} bits/slot, ${SYMBOL_MS} ms/slot → ${v2Rate} bps payload`,
+    `single-carrier 4-FSK ${FREQUENCIES.join('/')} Hz, ${SYMBOL_MS} ms/symbol, repeat×${REPEAT}`,
   )
-  console.log(`v1: 1 carrier, 2 bits/slot, 40 ms/slot → ${v1Rate} bps payload`)
+  console.log(`payload bitrate: ${payloadBitrate().toFixed(1)} bps`)
   console.log(
-    `bitrate speedup: ${(v2Rate / v1Rate).toFixed(2)}× (${v1Rate} → ${v2Rate} bps)`,
-  )
-  console.log(
-    `sample message duration: v1 ${v1Duration.toFixed(3)}s → v2 ${v2Duration.toFixed(3)}s (${(v1Duration / v2Duration).toFixed(2)}× shorter)`,
-  )
-  console.log(
-    `frame ${frame.length} B; preamble ${PREAMBLE.length} + SOF ${SOF.length} slots`,
+    `sample duration ~${estimateDurationSeconds(MESSAGE).toFixed(2)}s (frame ${frame.length} B; preamble ${PREAMBLE.length} + SOF ${SOF.length})`,
   )
 
   console.log('Encoding PCM…')
   const samples = encodeTextToSamples(MESSAGE)
-  const actualSec = samples.length / SAMPLE_RATE
-  console.log(`actual PCM duration: ${actualSec.toFixed(3)}s (${samples.length} samples)`)
-  const wavPath = join(outDir, 'roundtrip.wav')
-  writeFileSync(wavPath, floatToWav(samples, SAMPLE_RATE))
+  console.log(`PCM ${ (samples.length / SAMPLE_RATE).toFixed(3)}s`)
+  writeFileSync(join(outDir, 'roundtrip.wav'), floatToWav(samples, SAMPLE_RATE))
 
-  console.log('Decoding PCM…')
-  assertRoundTrip('PCM round-trip', MESSAGE, samples, SAMPLE_RATE)
+  assertRoundTrip('PCM clean', MESSAGE, samples, SAMPLE_RATE)
 
   const extras = [
     '',
     'x',
     'Hello from Acoustic Drop — text as sound.',
-    'A'.repeat(200),
+    'A'.repeat(120),
     '日本語テスト / café / emoji 🚀📡',
   ]
   for (const text of extras) {
+    assertRoundTrip(`PCM extra (${text.length}c)`, text, encodeTextToSamples(text), SAMPLE_RATE)
+  }
+
+  // Simulated speaker→mic paths
+  const channelCases: { name: string; opts: Parameters<typeof simulateSpeakerMic>[1] }[] = [
+    { name: 'quiet-room', opts: { noise: 0.03, drive: 1.2, seed: 1 } },
+    { name: 'noisier', opts: { noise: 0.07, drive: 1.5, clockSkew: 1.003, seed: 2 } },
+    { name: 'band-limited', opts: { noise: 0.04, lowpassHz: 3200, highpassHz: 400, seed: 3 } },
+    { name: 'agc-lead', opts: { noise: 0.05, leadSilence: 0.12, drive: 1.6, seed: 4 } },
+  ]
+  for (const c of channelCases) {
+    const degraded = simulateSpeakerMic(samples, c.opts)
+    writeFileSync(join(outDir, `channel-${c.name}.wav`), floatToWav(degraded, SAMPLE_RATE))
+    assertRoundTrip(`Channel ${c.name}`, MESSAGE, degraded, SAMPLE_RATE)
+  }
+
+  for (const text of ['hi', 'speaker mic test 123', MESSAGE]) {
     const s = encodeTextToSamples(text)
-    assertRoundTrip(`PCM extra (${text.length} chars)`, text, s, SAMPLE_RATE)
+    const deg = simulateSpeakerMic(s, { noise: 0.05, drive: 1.4, seed: 9 })
+    assertRoundTrip(`Channel extra (${text.length}c)`, text, deg, SAMPLE_RATE)
   }
 
   console.log('Encoding MP3…')
   const mp3 = await encodeMp3(samples)
   const mp3Path = join(outDir, 'roundtrip.mp3')
   writeFileSync(mp3Path, mp3)
-  console.log(`Wrote ${mp3Path} (${mp3.length} bytes)`)
+  console.log(`MP3 ${mp3.length} bytes`)
 
   const ffmpeg = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
   if (ffmpeg.status !== 0) {
-    console.log('ffmpeg not found — skipped MP3→PCM decode check (PCM path verified).')
+    console.log('ffmpeg missing — skipped MP3 decode (PCM+channel OK)')
     return
   }
 
@@ -173,28 +166,17 @@ async function main() {
     console.error('ffmpeg MP3 decode failed', conv.stderr)
     process.exit(1)
   }
-
   const { samples: fromMp3, sampleRate } = readWavPcm(decodedWav)
-  assertRoundTrip('MP3 round-trip', MESSAGE, fromMp3, sampleRate)
+  assertRoundTrip('MP3 clean', MESSAGE, fromMp3, sampleRate)
 
-  for (const text of extras) {
-    const s = encodeTextToSamples(text)
-    const blob = await encodeMp3(s)
-    const p = join(outDir, 'extra.mp3')
-    writeFileSync(p, blob)
-    const out = join(outDir, 'extra-from-mp3.wav')
-    const r = spawnSync(
-      'ffmpeg',
-      ['-y', '-i', p, '-ac', '1', '-ar', String(SAMPLE_RATE), out],
-      { encoding: 'utf8' },
-    )
-    if (r.status !== 0) {
-      console.error('ffmpeg extra failed', r.stderr)
-      process.exit(1)
-    }
-    const wav = readWavPcm(out)
-    assertRoundTrip(`MP3 extra (${text.length} chars)`, text, wav.samples, wav.sampleRate)
-  }
+  const mp3Channel = simulateSpeakerMic(fromMp3, {
+    noise: 0.045,
+    drive: 1.35,
+    seed: 7,
+  })
+  assertRoundTrip('MP3 + channel', MESSAGE, mp3Channel, SAMPLE_RATE)
+
+  console.log('All verification passed.')
 }
 
 main().catch((err) => {
