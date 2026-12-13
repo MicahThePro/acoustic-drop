@@ -1,12 +1,12 @@
 import { useRef, useState } from 'react'
-import { decodeMp3InWorker } from '../audio/workerClient'
-import { downloadBlob } from '../audio/mp3'
+import { decodeAudioInWorker } from '../audio/workerClient'
+import { downloadBlob } from '../audio/wav'
 
 export function Decoder() {
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState(
-    'Import an Acoustic Drop MP3 to recover the exact original file. Long files decode in a background worker.',
+    'Import an Acoustic Drop WAV to recover the exact original file. Long files decode in a background worker.',
   )
   const [dragOver, setDragOver] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -16,7 +16,7 @@ export function Decoder() {
     setProgress(0)
     setStatus(`Decoding ${f.name}…`)
     try {
-      const recovered = await decodeMp3InWorker(f, (p) => {
+      const recovered = await decodeAudioInWorker(f, (p) => {
         setProgress(p.ratio)
         setStatus(p.message)
       })
@@ -40,10 +40,10 @@ export function Decoder() {
     <section className="panel decode-panel" id="decode">
       <div className="panel-head">
         <p className="panel-kicker">Decode</p>
-        <h2>MP3 tones → file</h2>
+        <h2>Tone WAV → file</h2>
         <p className="panel-lead">
-          Import the encoded MP3 to download the exact original bytes. All processing stays on this
-          device.
+          Import the encoded WAV to download the exact original bytes. All processing stays on this
+          device. Legacy MP3s are attempted when the browser can decode them.
         </p>
       </div>
 
@@ -62,7 +62,7 @@ export function Decoder() {
           if (f && !busy) void runDecode(f)
         }}
       >
-        <p>Drop an Acoustic Drop MP3 here</p>
+        <p>Drop an Acoustic Drop WAV here</p>
         <div className="action-row">
           <button
             type="button"
@@ -70,13 +70,13 @@ export function Decoder() {
             disabled={busy}
             onClick={() => inputRef.current?.click()}
           >
-            {busy ? 'Decoding…' : 'Import MP3'}
+            {busy ? 'Decoding…' : 'Import WAV'}
           </button>
         </div>
         <input
           ref={inputRef}
           type="file"
-          accept="audio/mpeg,audio/mp3,.mp3"
+          accept="audio/wav,audio/wave,audio/x-wav,.wav,audio/mpeg,audio/mp3,.mp3"
           hidden
           onChange={(e) => {
             const f = e.target.files?.[0]

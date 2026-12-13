@@ -1,7 +1,8 @@
 import type { DecodeProgress, DecodedFile } from './decode'
 import type { EncodeProgress } from './encodeCore'
-import { decodeMp3ToFile } from './decode'
-import { encodeFileToMp3 } from './encode'
+import { decodeAudioToFile } from './decode'
+import { encodeFileToAudio } from './encode'
+import { isWavBytes, readWavPcm } from './wav'
 
 type WorkerOut =
   | { type: 'progress'; id: number; ratio: number; message: string }
@@ -9,7 +10,8 @@ type WorkerOut =
   | {
       type: 'encode-done'
       id: number
-      mp3: ArrayBuffer
+      audio: ArrayBuffer
+      mime: string
       durationSec: number
       nonceHex: string
     }
@@ -68,44 +70,33 @@ function runWorkerTask<T>(
   })
 }
 
-/** Decode MP3: PCM on main thread (Web Audio), modem work in a Worker when available. */
-export async function decodeMp3InWorker(
+/**
+ * Decode audio file: WAV→PCM on any thread (manual parse); modem work in Worker.
+ * Legacy MP3 falls back to full main-thread path (Web Audio).
+ */
+export async function decodeAudioInWorker(
   file: File,
   onProgress?: (p: DecodeProgress) => void,
 ): Promise<DecodedFile> {
   const w = getWorker()
-  if (!w) {
-    return decodeMp3ToFile(file, onProgress)
+  const bytes = new Uint8Array(await file.arrayBuffer())
+
+  if (!w || !isWavBytes(bytes)) {
+    return decodeAudioToFile(bytes, onProgress)
   }
 
-  onProgress?.({ phase: 'audio', ratio: 0.02, message: 'Decoding MP3 to PCM…' })
+  onProgress?.({ phase: 'audio', ratio: 0.05, message: 'Parsing WAV PCM…' })
   let pcm: Float32Array
   try {
-    const ctx = new AudioContext({ sampleRate: 44100 })
-    try {
-      const buf = await file.arrayBuffer()
-      const audio = await ctx.decodeAudioData(buf.slice(0))
-      onProgress?.({
-        phase: 'audio',
-        ratio: 0.12,
-        message: `Handing ${(audio.duration / 60).toFixed(1)} min PCM to worker…`,
-      })
-      if (audio.numberOfChannels === 1) {
-        pcm = new Float32Array(audio.getChannelData(0))
-      } else {
-        pcm = new Float32Array(audio.length)
-        for (let c = 0; c < audio.numberOfChannels; c++) {
-          const ch = audio.getChannelData(c)
-          for (let i = 0; i < pcm.length; i++) pcm[i]! += ch[i]! / audio.numberOfChannels
-        }
-      }
-    } finally {
-      await ctx.close().catch(() => undefined)
-    }
-  } catch (e) {
-    // Fallback: full decode on main thread.
-    return decodeMp3ToFile(file, onProgress)
+    pcm = readWavPcm(bytes)
+  } catch {
+    return decodeAudioToFile(bytes, onProgress)
   }
+  onProgress?.({
+    phase: 'audio',
+    ratio: 0.12,
+    message: `Handing ${(pcm.length / 44100 / 60).toFixed(1)} min PCM to worker…`,
+  })
 
   try {
     return await runWorkerTask<DecodedFile>(
@@ -129,19 +120,21 @@ export async function decodeMp3InWorker(
       },
     )
   } catch {
-    // Worker failed after PCM transfer — re-decode from file on main thread.
-    return decodeMp3ToFile(file, onProgress)
+    return decodeAudioToFile(file, onProgress)
   }
 }
 
-/** Encode file bytes in a Worker when available. */
+/** @deprecated alias */
+export const decodeMp3InWorker = decodeAudioInWorker
+
+/** Encode file → WAV in a Worker when available. */
 export async function encodeFileInWorker(
   file: File,
   onProgress?: (p: EncodeProgress) => void,
 ): Promise<{ blob: Blob; durationSec: number; nonceHex: string }> {
   const w = getWorker()
   if (!w) {
-    return encodeFileToMp3(file, onProgress)
+    return encodeFileToAudio(file, onProgress)
   }
 
   onProgress?.({ phase: 'read', ratio: 0.02, message: 'Reading file into memory…' })
@@ -170,20 +163,19 @@ export async function encodeFileInWorker(
       },
       (ratio, message) => {
         const phase: EncodeProgress['phase'] =
-          ratio >= 1 ? 'done' : ratio >= 0.65 ? 'mp3' : ratio >= 0.28 ? 'modulate' : 'read'
+          ratio >= 1 ? 'done' : ratio >= 0.65 ? 'pack' : ratio >= 0.28 ? 'modulate' : 'read'
         onProgress?.({ phase, ratio, message })
       },
       (msg) => {
         if (msg.type !== 'encode-done') return undefined
         return {
-          blob: new Blob([msg.mp3], { type: 'audio/mpeg' }),
+          blob: new Blob([msg.audio], { type: msg.mime || 'audio/wav' }),
           durationSec: msg.durationSec,
           nonceHex: msg.nonceHex,
         }
       },
     )
   } catch {
-    // Bytes were transferred — must re-read file for fallback.
-    return encodeFileToMp3(file, onProgress)
+    return encodeFileToAudio(file, onProgress)
   }
 }

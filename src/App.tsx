@@ -13,7 +13,7 @@ export default function App() {
         <p className="brand">Acoustic Drop</p>
         <h1>Hide any file inside machine tones.</h1>
         <p className="tagline">
-          Import a file, download an obfuscated multi-carrier MP3. Import that MP3 to recover the
+          Import a file, download an obfuscated multi-carrier WAV. Import that WAV to recover the
           exact file — offline, no speakers, no microphone.
         </p>
         <div className="hero-cta">
@@ -21,7 +21,7 @@ export default function App() {
             Encode file
           </a>
           <a className="btn btn-secondary" href="#decode">
-            Decode MP3
+            Decode WAV
           </a>
         </div>
         <p className="privacy-note">
@@ -37,9 +37,9 @@ export default function App() {
 
       <footer className="footer">
         <p>
-          Protocol v6 packs scrambled file bytes into interleaved 8-carrier 4-FSK tones, then MP3.
-          Designed so casual inspection cannot recover the payload; our decoder round-trips exact
-          bytes.
+          Protocol v6 packs scrambled file bytes into interleaved 8-carrier 4-FSK tones, then a PCM
+          WAV container (reliable long-file decode). Casual inspection cannot recover the payload;
+          our decoder round-trips exact bytes.
         </p>
       </footer>
     </div>

@@ -1,10 +1,9 @@
 /// <reference lib="webworker" />
 /**
- * Off-main-thread encode/decode so long MP3s don't freeze the UI.
- * MP3→PCM still uses AudioContext on the main thread (not available in workers);
- * this worker takes PCM (decode) or file bytes (encode) and does the heavy modem work.
+ * Off-main-thread encode/decode so long audio files don't freeze the UI.
+ * WAV PCM parse can happen on either side; this worker does modem + WAV pack.
  */
-import { encodeFileBytesToMp3 } from '../audio/encodeCore'
+import { encodeFileBytesToAudio } from '../audio/encodeCore'
 import { decodePcmToFile } from '../audio/decode'
 
 export type WorkerIn =
@@ -33,7 +32,8 @@ export type WorkerOut =
   | {
       type: 'encode-done'
       id: number
-      mp3: ArrayBuffer
+      audio: ArrayBuffer
+      mime: string
       durationSec: number
       nonceHex: string
     }
@@ -64,7 +64,7 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
     }
 
     if (msg.type === 'encode-bytes') {
-      const result = await encodeFileBytesToMp3(
+      const result = await encodeFileBytesToAudio(
         new Uint8Array(msg.bytes),
         msg.name,
         msg.mime,
@@ -74,7 +74,8 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       const out: WorkerOut = {
         type: 'encode-done',
         id: msg.id,
-        mp3: buf,
+        audio: buf,
+        mime: result.blob.type || 'audio/wav',
         durationSec: result.durationSec,
         nonceHex: result.nonceHex,
       }

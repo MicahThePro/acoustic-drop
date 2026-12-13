@@ -1,13 +1,13 @@
 import { MAX_FILE_BYTES, assertFileSize } from './protocol'
-import { encodeFileBytesToMp3, type EncodeProgress } from './encodeCore'
+import { encodeFileBytesToAudio, type EncodeProgress } from './encodeCore'
 
 export type { EncodeProgress }
 
 /**
- * Encode any file into an Acoustic Drop MP3 (tones only in the file — never played).
+ * Encode any file into an Acoustic Drop WAV (PCM tones — never played).
  * Prefer {@link encodeFileInWorker} from the UI for long files.
  */
-export async function encodeFileToMp3(
+export async function encodeFileToAudio(
   file: File,
   onProgress?: (p: EncodeProgress) => void,
 ): Promise<{ blob: Blob; durationSec: number; nonceHex: string }> {
@@ -31,10 +31,13 @@ export async function encodeFileToMp3(
     )
   }
 
-  return encodeFileBytesToMp3(
+  return encodeFileBytesToAudio(
     data,
     file.name || 'file.bin',
     file.type || 'application/octet-stream',
     onProgress,
   )
 }
+
+/** @deprecated alias kept for older imports */
+export const encodeFileToMp3 = encodeFileToAudio

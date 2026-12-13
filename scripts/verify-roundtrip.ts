@@ -1,8 +1,8 @@
 /**
- * Binary file → wire → PCM → (MP3) → PCM → file round-trip for Acoustic Drop v6.
+ * Binary file → wire → PCM → WAV → PCM → file round-trip (browser-equivalent path).
+ * Includes a multi-minute WAV encode→decode check without Web Audio / lamejs.
  */
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   CHUNK_PAYLOAD,
@@ -14,10 +14,17 @@ import {
   parseHeader,
   payloadBitrate,
   randomNonce,
+  estimateDurationSeconds,
 } from '../src/audio/protocol'
 import { scrambleBytes, descrambleBytes } from '../src/audio/scramble'
-import { modulateWireBytes, demodulateToWireBytes } from '../src/audio/modulate'
-import { Mp3Encoder } from '@breezystack/lamejs'
+import {
+  modulateWireBytes,
+  demodulateToWireBytes,
+  demodulateAcousticFile,
+} from '../src/audio/modulate'
+import { samplesToWavBlob, readWavPcm, isWavBytes } from '../src/audio/wav'
+import { encodeFileBytesToAudio } from '../src/audio/encodeCore'
+import { decodeAudioToFile } from '../src/audio/decode'
 
 function buildWire(data: Uint8Array, name: string, mime: string, nonce: Uint8Array): Uint8Array {
   const header = buildHeader({ name, mime, size: data.length, nonce })
@@ -61,56 +68,6 @@ function recoverFromWire(wire: Uint8Array): { name: string; data: Uint8Array } {
   return { name: meta.name, data: out }
 }
 
-function floatToWav(samples: Float32Array): Buffer {
-  const dataSize = samples.length * 2
-  const buffer = Buffer.alloc(44 + dataSize)
-  buffer.write('RIFF', 0)
-  buffer.writeUInt32LE(36 + dataSize, 4)
-  buffer.write('WAVE', 8)
-  buffer.write('fmt ', 12)
-  buffer.writeUInt32LE(16, 16)
-  buffer.writeUInt16LE(1, 20)
-  buffer.writeUInt16LE(1, 22)
-  buffer.writeUInt32LE(SAMPLE_RATE, 24)
-  buffer.writeUInt32LE(SAMPLE_RATE * 2, 28)
-  buffer.writeUInt16LE(2, 32)
-  buffer.writeUInt16LE(16, 34)
-  buffer.write('data', 36)
-  buffer.writeUInt32LE(dataSize, 40)
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]!))
-    buffer.writeInt16LE(s < 0 ? s * 0x8000 : s * 0x7fff, 44 + i * 2)
-  }
-  return buffer
-}
-
-function readWavPcm(path: string): Float32Array {
-  const buf = readFileSync(path)
-  const count = Math.floor((buf.length - 44) / 2)
-  const samples = new Float32Array(count)
-  for (let i = 0; i < count; i++) samples[i] = buf.readInt16LE(44 + i * 2) / 0x8000
-  return samples
-}
-
-function encodeMp3(samples: Float32Array): Buffer {
-  const encoder = new Mp3Encoder(1, SAMPLE_RATE, 128)
-  const pcm = new Int16Array(samples.length)
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]!))
-    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff
-  }
-  const parts: Buffer[] = []
-  const block = 1152
-  for (let i = 0; i < pcm.length; i += block) {
-    const slice = pcm.subarray(i, Math.min(i + block, pcm.length))
-    const chunk = encoder.encodeBuffer(slice)
-    if (chunk.length) parts.push(Buffer.from(chunk))
-  }
-  const end = encoder.flush()
-  if (end.length) parts.push(Buffer.from(end))
-  return Buffer.concat(parts)
-}
-
 function assertEqual(a: Uint8Array, b: Uint8Array, label: string) {
   if (a.length !== b.length) {
     console.error(label, 'length', a.length, b.length)
@@ -123,6 +80,11 @@ function assertEqual(a: Uint8Array, b: Uint8Array, label: string) {
     }
   }
   console.log(label, 'OK', a.length, 'bytes')
+}
+
+async function blobToUint8(blob: Blob): Promise<Uint8Array> {
+  const ab = await blob.arrayBuffer()
+  return new Uint8Array(ab)
 }
 
 async function main() {
@@ -142,38 +104,66 @@ async function main() {
   for (const c of cases) {
     const nonce = randomNonce()
     const wire = buildWire(c.data, c.name, 'application/octet-stream', nonce)
-    const recoveredWire = recoverFromWire(wire)
-    assertEqual(c.data, recoveredWire.data, `wire ${c.name}`)
+    assertEqual(c.data, recoverFromWire(wire).data, `wire ${c.name}`)
 
     const pcm = modulateWireBytes(wire, PUBLIC_TONE_NONCE)
     const demod = demodulateToWireBytes(pcm, PUBLIC_TONE_NONCE, wire.length)
-    const recoveredPcm = recoverFromWire(demod)
-    assertEqual(c.data, recoveredPcm.data, `pcm ${c.name}`)
+    assertEqual(c.data, recoverFromWire(demod).data, `pcm ${c.name}`)
 
-    writeFileSync(join(outDir, `${c.name}.wav`), floatToWav(pcm))
-    const mp3 = encodeMp3(pcm)
-    writeFileSync(join(outDir, `${c.name}.mp3`), mp3)
+    // Browser path: WAV pack → manual parse → demod (no Web Audio).
+    const wavBlob = samplesToWavBlob(pcm)
+    const wavBytes = await blobToUint8(wavBlob)
+    if (!isWavBytes(wavBytes)) throw new Error('WAV magic missing')
+    writeFileSync(join(outDir, `${c.name}.acoustic-drop.wav`), wavBytes)
+    const fromWav = readWavPcm(wavBytes)
+    const demodWav = demodulateAcousticFile(fromWav, PUBLIC_TONE_NONCE, (probe) => {
+      const { meta, headerLen } = parseHeader(probe)
+      const ec = meta.size === 0 ? 1 : Math.ceil(meta.size / CHUNK_PAYLOAD)
+      return headerLen + ec * (4 + 2 + 4) + meta.size
+    })
+    assertEqual(c.data, recoverFromWire(demodWav).data, `wav ${c.name}`)
 
-    const ffmpeg = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
-    if (ffmpeg.status === 0) {
-      const wavOut = join(outDir, `${c.name}.from-mp3.wav`)
-      const r = spawnSync(
-        'ffmpeg',
-        ['-y', '-i', join(outDir, `${c.name}.mp3`), '-ac', '1', '-ar', String(SAMPLE_RATE), wavOut],
-        { encoding: 'utf8' },
-      )
-      if (r.status !== 0 || !existsSync(wavOut)) {
-        console.error('ffmpeg failed', r.stderr)
-        process.exit(1)
-      }
-      const fromMp3 = readWavPcm(wavOut)
-      const demodMp3 = demodulateToWireBytes(fromMp3, PUBLIC_TONE_NONCE, wire.length)
-      const recoveredMp3 = recoverFromWire(demodMp3)
-      assertEqual(c.data, recoveredMp3.data, `mp3 ${c.name}`)
-    } else {
-      console.log('ffmpeg missing — skipped MP3 path for', c.name)
-    }
+    // High-level encodeCore → decodeAudioToFile (same as app, without Worker).
+    const encoded = await encodeFileBytesToAudio(c.data, c.name, 'application/octet-stream')
+    const high = await decodeAudioToFile(await blobToUint8(encoded.blob))
+    assertEqual(c.data, high.data, `app-path ${c.name}`)
   }
+
+  // Multi-minute payload (~2+ min of tone audio) through WAV browser path.
+  const minutes = 2.2
+  const payloadBytes = Math.ceil(minutes * 60 * (payloadBitrate() / 8))
+  const longData = Uint8Array.from({ length: payloadBytes }, (_, i) => (i * 13 + 7) & 0xff)
+  console.log(
+    'long case',
+    payloadBytes,
+    'bytes → ~',
+    estimateDurationSeconds(payloadBytes, 'long.bin').toFixed(1),
+    's audio',
+  )
+  const t0 = performance.now()
+  const longEnc = await encodeFileBytesToAudio(longData, 'long.bin', 'application/octet-stream')
+  const longBytes = await blobToUint8(longEnc.blob)
+  writeFileSync(join(outDir, 'long.acoustic-drop.wav'), longBytes)
+  console.log(
+    'long wav',
+    (longBytes.length / (1024 * 1024)).toFixed(2),
+    'MiB encode',
+    (performance.now() - t0).toFixed(0),
+    'ms',
+  )
+  const t1 = performance.now()
+  const longDec = await decodeAudioToFile(longBytes)
+  console.log('long decode', (performance.now() - t1).toFixed(0), 'ms')
+  assertEqual(longData, longDec.data, 'wav multi-minute')
+
+  // Sanity: sample count ≈ duration
+  const pcmCheck = readWavPcm(longBytes)
+  const sec = pcmCheck.length / SAMPLE_RATE
+  if (sec < 120) {
+    console.error('expected multi-minute audio, got', sec, 's')
+    process.exit(1)
+  }
+  console.log('long audio duration', sec.toFixed(1), 's')
 
   console.log('All verification passed.')
 }

@@ -10,16 +10,16 @@ import {
 } from './protocol'
 import { scrambleBytes } from './scramble'
 import { modulateWireBytes } from './modulate'
-import { createMp3Encoder } from './mp3'
+import { samplesToWavBlob } from './wav'
 
 export type EncodeProgress = {
-  phase: 'read' | 'modulate' | 'mp3' | 'done'
+  phase: 'read' | 'modulate' | 'pack' | 'done'
   ratio: number
   message: string
 }
 
-/** Encode raw file bytes → Acoustic Drop MP3 (usable on main thread or in a worker). */
-export async function encodeFileBytesToMp3(
+/** Encode raw file bytes → Acoustic Drop WAV (PCM tones; no lamejs). */
+export async function encodeFileBytesToAudio(
   data: Uint8Array,
   name: string,
   mime: string,
@@ -59,6 +59,7 @@ export async function encodeFileBytesToMp3(
         ratio: 0.05 + 0.2 * (off / Math.max(1, data.length)),
         message: `Scrambling chunk ${index}…`,
       })
+      if (index % 4 === 0) await new Promise((r) => setTimeout(r, 0))
     }
   }
 
@@ -100,32 +101,31 @@ export async function encodeFileBytesToMp3(
   }
 
   onProgress?.({
-    phase: 'mp3',
-    ratio: 0.65,
-    message: 'Compressing to MP3 (download only — not played)…',
+    phase: 'pack',
+    ratio: 0.68,
+    message: 'Packing WAV (PCM tones — download only)…',
   })
 
   try {
-    const enc = createMp3Encoder(128)
-    const slice = 44100 * 2
-    for (let i = 0; i < pcm.length; i += slice) {
-      enc.push(pcm.subarray(i, Math.min(i + slice, pcm.length)))
+    const blob = samplesToWavBlob(pcm, (r, message) => {
       onProgress?.({
-        phase: 'mp3',
-        ratio: 0.65 + 0.3 * (i / Math.max(1, pcm.length)),
-        message: 'Compressing to MP3…',
+        phase: 'pack',
+        ratio: 0.68 + 0.28 * r,
+        message,
       })
-      // Yield so progress can flush (main thread or worker event loop).
-      await new Promise((r) => setTimeout(r, 0))
-    }
-    const blob = enc.finish()
-    onProgress?.({ phase: 'done', ratio: 1, message: 'MP3 ready' })
+    })
+    // Drop PCM reference for GC before returning.
+    pcm = new Float32Array(0)
+    onProgress?.({ phase: 'done', ratio: 1, message: 'WAV ready' })
     return {
       blob,
       durationSec: estimateDurationSeconds(data.length, name),
       nonceHex: [...nonce].map((b) => b.toString(16).padStart(2, '0')).join(''),
     }
   } catch {
-    throw new Error('MP3 encode failed — file may be too large for this browser session.')
+    throw new Error('WAV pack failed — file may be too large for this browser session.')
   }
 }
+
+/** @deprecated alias */
+export const encodeFileBytesToMp3 = encodeFileBytesToAudio

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { encodeFileInWorker } from '../audio/workerClient'
-import { downloadBlob } from '../audio/mp3'
+import { downloadBlob } from '../audio/wav'
 import { MAX_FILE_BYTES, estimateDurationSeconds, payloadBitrate } from '../audio/protocol'
 
 function formatBytes(n: number): string {
@@ -15,7 +15,7 @@ export function Encoder() {
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState(
-    'Import any file (max 1 GB). Export is an MP3 of obfuscated tones — never played in the browser.',
+    'Import any file (max 1 GB). Export is a WAV of obfuscated tones — never played in the browser.',
   )
   const [dragOver, setDragOver] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -36,10 +36,10 @@ export function Encoder() {
         setProgress(p.ratio)
         setStatus(p.message)
       })
-      const outName = `${f.name.replace(/\.[^.]+$/, '') || 'file'}.acoustic-drop.mp3`
+      const outName = `${f.name.replace(/\.[^.]+$/, '') || 'file'}.acoustic-drop.wav`
       downloadBlob(blob, outName)
       setStatus(
-        `Downloaded ${outName} (${formatBytes(blob.size)}). Import this MP3 on the decode side to recover the exact file.`,
+        `Downloaded ${outName} (${formatBytes(blob.size)}). Import this WAV on the decode side to recover the exact file.`,
       )
       setProgress(1)
     } catch (e) {
@@ -54,10 +54,10 @@ export function Encoder() {
     <section className="panel encode-panel" id="encode">
       <div className="panel-head">
         <p className="panel-kicker">Encode</p>
-        <h2>File → MP3 tones</h2>
+        <h2>File → tone WAV</h2>
         <p className="panel-lead">
-          Any file type becomes a downloadable MP3 of multi-carrier obfuscated tones. Nothing is
-          played through speakers.
+          Any file type becomes a downloadable WAV of multi-carrier obfuscated tones. Nothing is
+          played through speakers. WAV keeps exact PCM so long files always decode.
         </p>
       </div>
 
