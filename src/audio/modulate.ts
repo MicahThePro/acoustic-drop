@@ -330,7 +330,8 @@ export function modulateWireBytes(
   ]
   const slots = [...control, ...dataSlots]
   const ramp = Math.min(80, Math.floor(SAMPLES_PER_SYMBOL / 5))
-  const amp = 0.58 / Math.sqrt(CARRIER_COUNT)
+  // Hard headroom: N coherent sines must stay inside ±1 before int16 WAV pack.
+  const amp = 0.92 / CARRIER_COUNT
   const samples = new Float32Array(slots.length * SAMPLES_PER_SYMBOL)
   const phases = new Float64Array(CARRIER_COUNT)
 

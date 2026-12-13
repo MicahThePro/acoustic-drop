@@ -5,7 +5,8 @@ export const SAMPLE_RATE = 44100
 export const VERSION = 6
 export const MAGIC = new Uint8Array([0xad, 0xd0, 0xf1, 0x6e])
 export const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 1 GiB
-export const CHUNK_PAYLOAD = 64 * 1024
+/** Must fit in the uint16 chunk length field (max 65535). */
+export const CHUNK_PAYLOAD = 32 * 1024
 
 /**
  * 32 mid/high tones (200 Hz spacing). Grouped into 8 carriers × 4-FSK.
@@ -131,6 +132,7 @@ export function buildChunk(index: number, data: Uint8Array): Uint8Array {
   out[1] = (index >>> 16) & 0xff
   out[2] = (index >>> 8) & 0xff
   out[3] = index & 0xff
+  if (data.length > 0xffff) throw new Error('Chunk payload exceeds uint16 length field')
   out[4] = (data.length >> 8) & 0xff
   out[5] = data.length & 0xff
   out.set(data, 6)
