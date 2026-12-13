@@ -6,7 +6,7 @@ import {
   parseHeader,
 } from './protocol'
 import { descrambleBytes } from './scramble'
-import { demodulateToWireBytes } from './modulate'
+import { demodulateAcousticFile, type DemodProgress } from './modulate'
 
 export type DecodeProgress = {
   phase: 'audio' | 'demod' | 'assemble' | 'done'
@@ -20,12 +20,28 @@ export type DecodedFile = {
   data: Uint8Array
 }
 
-async function decodeMp3ToPcm(file: File): Promise<Float32Array> {
+async function decodeMp3ToPcm(
+  file: File | ArrayBuffer | Uint8Array,
+  onProgress?: (p: DecodeProgress) => void,
+): Promise<Float32Array> {
   let ctx: AudioContext | null = null
   try {
-    ctx = new AudioContext()
-    const buf = await file.arrayBuffer()
-    const audio = await ctx.decodeAudioData(buf.slice(0))
+    onProgress?.({ phase: 'audio', ratio: 0.02, message: 'Decoding MP3 to PCM…' })
+    const buf =
+      file instanceof File
+        ? await file.arrayBuffer()
+        : file instanceof Uint8Array
+          ? file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength)
+          : file
+
+    ctx = new AudioContext({ sampleRate: 44100 })
+    const audio = await ctx.decodeAudioData((buf as ArrayBuffer).slice(0))
+    onProgress?.({
+      phase: 'audio',
+      ratio: 0.12,
+      message: `PCM ready (${(audio.duration / 60).toFixed(1)} min)…`,
+    })
+
     if (audio.numberOfChannels === 1) {
       return new Float32Array(audio.getChannelData(0))
     }
@@ -45,44 +61,23 @@ async function decodeMp3ToPcm(file: File): Promise<Float32Array> {
   }
 }
 
-/** Recover the original file bytes from an Acoustic Drop MP3. */
-export async function decodeMp3ToFile(
-  mp3: File,
-  onProgress?: (p: DecodeProgress) => void,
-): Promise<DecodedFile> {
-  onProgress?.({ phase: 'audio', ratio: 0.05, message: 'Decoding MP3 to PCM…' })
-  const pcm = await decodeMp3ToPcm(mp3)
-
-  onProgress?.({ phase: 'demod', ratio: 0.25, message: 'Syncing and reading header…' })
-
-  let wire: Uint8Array | null = null
-  let lastErr: Error | null = null
-  for (const probe of [1024, 4096, 16384, 65536]) {
-    try {
-      wire = demodulateToWireBytes(pcm, PUBLIC_TONE_NONCE, probe)
-      break
-    } catch (e) {
-      lastErr = e instanceof Error ? e : new Error('Demod failed')
-    }
-  }
-  if (!wire) throw lastErr ?? new Error('Could not read header from MP3')
-
-  const { meta, headerLen } = parseHeader(wire)
-  assertFileSize(meta.size)
-
-  const expectedChunks = meta.size === 0 ? 1 : Math.ceil(meta.size / CHUNK_PAYLOAD)
-  const wireLen = headerLen + expectedChunks * (4 + 2 + 4) + meta.size
-
-  onProgress?.({
+function mapDemodProgress(p: DemodProgress): DecodeProgress {
+  return {
     phase: 'demod',
-    ratio: 0.45,
-    message: `Demodulating ${meta.size.toLocaleString()} byte payload…`,
-  })
+    ratio: Math.min(0.72, p.ratio),
+    message: p.message,
+  }
+}
 
-  const fullWire = demodulateToWireBytes(pcm, PUBLIC_TONE_NONCE, wireLen)
-  parseHeader(fullWire)
+function assembleFile(
+  fullWire: Uint8Array,
+  onProgress?: (p: DecodeProgress) => void,
+): DecodedFile {
+  const { meta, headerLen } = parseHeader(fullWire)
+  assertFileSize(meta.size)
+  const expectedChunks = meta.size === 0 ? 1 : Math.ceil(meta.size / CHUNK_PAYLOAD)
 
-  onProgress?.({ phase: 'assemble', ratio: 0.75, message: 'Assembling and descrambling file…' })
+  onProgress?.({ phase: 'assemble', ratio: 0.78, message: 'Assembling and descrambling file…' })
 
   const out = new Uint8Array(meta.size)
   let offset = headerLen
@@ -97,7 +92,7 @@ export async function decodeMp3ToFile(
     offset = next
     onProgress?.({
       phase: 'assemble',
-      ratio: 0.75 + 0.2 * ((i + 1) / expectedChunks),
+      ratio: 0.78 + 0.2 * ((i + 1) / expectedChunks),
       message: `Chunk ${i + 1}/${expectedChunks}…`,
     })
   }
@@ -107,4 +102,35 @@ export async function decodeMp3ToFile(
 
   onProgress?.({ phase: 'done', ratio: 1, message: 'File recovered' })
   return { name: meta.name, mime: meta.mime, data: out }
+}
+
+function resolveWireLength(probe: Uint8Array): number {
+  const { meta, headerLen } = parseHeader(probe)
+  assertFileSize(meta.size)
+  const expectedChunks = meta.size === 0 ? 1 : Math.ceil(meta.size / CHUNK_PAYLOAD)
+  return headerLen + expectedChunks * (4 + 2 + 4) + meta.size
+}
+
+/**
+ * Recover the original file bytes from an Acoustic Drop MP3.
+ * Sync is bounded to the first ~2.5s; slots demodulate once (no full-file O(n) re-scan).
+ */
+export async function decodeMp3ToFile(
+  mp3: File | ArrayBuffer | Uint8Array,
+  onProgress?: (p: DecodeProgress) => void,
+): Promise<DecodedFile> {
+  const pcm = await decodeMp3ToPcm(mp3, onProgress)
+  return decodePcmToFile(pcm, onProgress)
+}
+
+/** Demodulate PCM already in memory (used by workers). */
+export async function decodePcmToFile(
+  pcm: Float32Array,
+  onProgress?: (p: DecodeProgress) => void,
+): Promise<DecodedFile> {
+  onProgress?.({ phase: 'demod', ratio: 0.15, message: 'Syncing tone preamble…' })
+  const fullWire = demodulateAcousticFile(pcm, PUBLIC_TONE_NONCE, resolveWireLength, (p) => {
+    onProgress?.(mapDemodProgress(p))
+  })
+  return assembleFile(fullWire, onProgress)
 }

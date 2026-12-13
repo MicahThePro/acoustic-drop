@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { encodeFileToMp3 } from '../audio/encode'
+import { encodeFileInWorker } from '../audio/workerClient'
 import { downloadBlob } from '../audio/mp3'
 import { MAX_FILE_BYTES, estimateDurationSeconds, payloadBitrate } from '../audio/protocol'
 
@@ -32,7 +32,7 @@ export function Encoder() {
     setProgress(0)
     setStatus(`Encoding ${f.name}…`)
     try {
-      const { blob } = await encodeFileToMp3(f, (p) => {
+      const { blob } = await encodeFileInWorker(f, (p) => {
         setProgress(p.ratio)
         setStatus(p.message)
       })

@@ -1,12 +1,12 @@
 import { useRef, useState } from 'react'
-import { decodeMp3ToFile } from '../audio/decode'
+import { decodeMp3InWorker } from '../audio/workerClient'
 import { downloadBlob } from '../audio/mp3'
 
 export function Decoder() {
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState(
-    'Import an Acoustic Drop MP3 to recover the exact original file. No microphone — download only.',
+    'Import an Acoustic Drop MP3 to recover the exact original file. Long files decode in a background worker.',
   )
   const [dragOver, setDragOver] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -16,7 +16,7 @@ export function Decoder() {
     setProgress(0)
     setStatus(`Decoding ${f.name}…`)
     try {
-      const recovered = await decodeMp3ToFile(f, (p) => {
+      const recovered = await decodeMp3InWorker(f, (p) => {
         setProgress(p.ratio)
         setStatus(p.message)
       })
